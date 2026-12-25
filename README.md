@@ -1,4 +1,120 @@
-# REDRUST — Phase 5: task leases, bounded retries and crash recovery
+# REDRUST — Phase 6: REDRUST Control Center
+
+The React + TypeScript dashboard monitors the coordinator and submits typed
+Sum and Delay tasks. Everything runs on trusted IPv4 loopback. There is no
+authentication: keep the service local and do not forward its ports.
+
+## Start the dashboard
+
+From the workspace root with Rust and Node 22.12+ (tested on Node 22.23.4,
+npm 10.9.9):
+
+```sh
+cd dashboard
+npm install
+npm test
+npm run build
+cd ..
+cargo build --workspace
+REDRUST_STORAGE=memory target/debug/redrust-coordinator
+```
+
+Open **http://127.0.0.1:8080/**. Axum serves `dashboard/dist/index.html`
+at `/` and the built bundles under `/assets`. Rebuilding the frontend
+updates those files without recompiling Rust. Without a build, the UI
+returns 404 and the API and CLI workers still work. Navigation uses hash
+URLs (`/#/tasks`, `/#/workers`) to keep API paths separate.
+
+In two other terminals, from the workspace root:
+
+```sh
+target/debug/network-worker --coordinator http://127.0.0.1:8080 --worker-id alpha
+```
+
+```sh
+target/debug/network-worker --coordinator http://127.0.0.1:8080 --worker-id beta
+```
+
+Use **New task** to submit a sum (`12, -2, 32`), a delay, or a delay longer
+than its timeout to watch retries. Workers exit gracefully on Ctrl+C. For
+Redis persistence, use the Redis configuration below instead of the memory
+coordinator. Only one coordinator can use port 8080 at a time.
+
+For hot reload, leave Axum running and run `npm run dev` in `dashboard/`.
+Open **http://127.0.0.1:5173/**. Vite proxies the public monitoring and
+submission routes to Axum. No browser configuration or Redis URL is needed.
+
+## Dashboard architecture
+
+```text
+React pages → useMonitor → typed HTTP client → Axum → memory or Redis
+     │                                         ↑
+     └────── validated POST /tasks ─────────────┘
+                          CLI workers → claim / complete
+```
+
+- Overview counts real tasks by status and splits Pending into ready and
+  delayed using `retry_at_ms`. Chart percentages use all retained tasks.
+  The queue prioritizes running and pending tasks; the API has no creation
+  timestamp. Click a status card to filter the task list.
+- Tasks searches IDs and worker names, filters by status and paginates
+  results. The detail dialog shows the UUID, attempts, timeout, assignment,
+  deadlines, last failure and typed outcome. Form validation mirrors core
+  bounds. Submission is single-flight and never automatically retried.
+- Workers groups the current `worker_id` values on task records. An active
+  assignment means Running. There are no heartbeats. Requeue clears the
+  previous owner, so this view cannot reconstruct every previous attempt.
+- Visible tabs read `GET /health`, `GET /tasks` and, when selected,
+  `GET /tasks/{id}` sequentially. Each poll finishes before scheduling
+  the next one second later. Hidden tabs abort polling; returning refreshes
+  immediately. Failed polls back off up to 16 seconds. The last complete
+  snapshot stays visible and is marked stale on failure or after four
+  seconds without a refresh. Initial loading and outages show no invented
+  counts. The readiness check covers coordinator storage; the existing API
+  does not identify which backend is configured.
+- Deadlines come from the coordinator. Browser-local countdowns are
+  approximate because Redis uses server time and memory uses an anchored
+  monotonic clock. A countdown reaching zero never changes task state in
+  the UI. No private claim token, Redis secret or new persisted field is
+  required. All icons and styles ship locally.
+
+## Browser verification
+
+Use a **dedicated** Redis instance as described below, a fresh namespace,
+the built dashboard and no other workers. From the workspace root:
+
+```sh
+REDRUST_STORAGE=redis REDRUST_REDIS_URL=redis://127.0.0.1:16389/ \
+  REDRUST_NAMESPACE="browser-$(date +%s)" REDRUST_LEASE_GRACE_MS=500 \
+  target/debug/redrust-coordinator
+```
+
+In a second terminal:
+
+```sh
+cd dashboard
+CHROME_BIN=/path/to/local/chrome npm run test:browser
+```
+
+The Playwright Core script uses an existing Chrome/Chromium executable.
+It starts CLI workers, kills its own alpha worker during a task, verifies
+reassignment, submits tasks through the UI and exercises filtering, keyboard
+dismissal, stale-data handling and reconnection. It stops its own workers.
+The task records remain in the test namespace. Generated screenshots are
+local and ignored by Git: `dashboard/screenshots/overview.png`, `mobile.png`,
+`recovery.png`, `workers-mobile.png` and `tasks-mobile.png`.
+
+Verified with Chrome for Testing 159 at 1440×960, 390×844 and 320×720.
+The UI showed sum 42 and a 1,800 ms delay succeeding on attempt 1,
+a 1,000 ms delay with a 100 ms timeout failing on attempt 2, and a
+2,500 ms delay succeeding on beta's second attempt after alpha was killed.
+A separate controlled Redis outage check preserved the last snapshot,
+displayed a 503 warning and returned to Live after restart. The browser
+test uses temporary offline mode to exercise the stale state without
+stopping any service. The frontend suite passed 9 tests; the Rust suite
+passed 24 default tests and 8 separately enabled Redis tests.
+
+## Phase 5: task leases, bounded retries and crash recovery
 
 The coordinator supports two storage backends. Both serve the same Phase 3
 HTTP routes, JSON types, validation rules and status codes. `redrust-core`

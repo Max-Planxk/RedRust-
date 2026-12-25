@@ -13,6 +13,7 @@ use redrust_core::{MAX_ABS_VALUE, Task, TaskKind, TaskStatus};
 use redrust_protocol::*;
 use std::{env, sync::Arc, time::Duration};
 use storage::{Backend, StoreError};
+use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
 const CAPACITY: usize = 1024;
@@ -278,7 +279,10 @@ fn router(store: Backend, grace_ms: u64) -> Router {
             }
         }
     });
+    let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dashboard/dist");
     Router::new()
+        .route_service("/", ServeFile::new(dist.join("index.html")))
+        .nest_service("/assets", ServeDir::new(dist.join("assets")))
         .route("/health", get(health))
         .route("/tasks", post(submit).get(list))
         .route("/tasks/{id}", get(detail))
