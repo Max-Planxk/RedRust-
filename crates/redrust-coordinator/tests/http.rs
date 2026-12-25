@@ -3,7 +3,7 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
-use redrust_coordinator::app;
+use redrust_coordinator::{app, redis_app};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -64,7 +64,10 @@ async fn validates_before_queueing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn racing_workers_share_one_attempt() {
-    let app = app();
+    race(app()).await;
+}
+
+async fn race(app: Router) {
     let task = call(&app, "/tasks", sum(), 201).await;
     let mut workers = tokio::task::JoinSet::new();
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(16));
@@ -97,7 +100,10 @@ async fn racing_workers_share_one_attempt() {
 
 #[tokio::test]
 async fn fifo_and_authenticated_completion() {
-    let app = app();
+    lifecycle(app()).await;
+}
+
+async fn lifecycle(app: Router) {
     let first = call(&app, "/tasks", sum(), 201).await;
     let second = call(
         &app,
@@ -140,4 +146,140 @@ async fn fifo_and_authenticated_completion() {
     assert_eq!(failed["status"], "Failed");
     assert_eq!(failed["attempts"], 1);
     call(&app, "/workers/claim", json!({"worker_id":"b"}), 204).await;
+}
+
+fn isolated() -> (Router, String, String) {
+    let url = std::env::var("REDRUST_TEST_REDIS_URL").expect("provide an isolated test Redis URL");
+    let namespace = format!("test-{}", uuid::Uuid::new_v4());
+    (redis_app(&url, &namespace).unwrap(), url, namespace)
+}
+
+#[tokio::test]
+async fn redis_unavailable_does_not_fall_back() {
+    let app = redis_app("redis://127.0.0.1:0/", "offline").unwrap();
+    for path in ["/health", "/tasks", "/tasks/unknown"] {
+        call(&app, path, Value::Null, 503).await;
+    }
+    call(&app, "/tasks", sum(), 503).await;
+    call(&app, "/workers/claim", json!({"worker_id":"w"}), 503).await;
+    call(
+        &app,
+        "/tasks/unknown/complete",
+        json!({"worker_id":"w","claim_token":"t","outcome":{"type":"sum","total":3}}),
+        503,
+    )
+    .await;
+    assert!(redis_app("redis://example.org", "test").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires REDRUST_TEST_REDIS_URL"]
+async fn redis_racing_workers_share_one_attempt() {
+    race(isolated().0).await;
+}
+
+#[tokio::test]
+#[ignore = "requires REDRUST_TEST_REDIS_URL"]
+async fn redis_fifo_and_authenticated_completion() {
+    lifecycle(isolated().0).await;
+}
+
+#[tokio::test]
+#[ignore = "requires REDRUST_TEST_REDIS_URL"]
+async fn redis_capacity_is_atomic() {
+    let (app, url, ns) = isolated();
+    for _ in 0..1023 {
+        call(&app, "/tasks", sum(), 201).await;
+    }
+    let submit = || {
+        let req = Request::post("/tasks")
+            .header("content-type", "application/json")
+            .body(Body::from(sum().to_string()))
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+    let (a, b) = tokio::join!(submit(), submit());
+    let mut codes = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    codes.sort();
+    assert_eq!(codes, [201, 503]);
+    call(&app, "/tasks", sum(), 503).await;
+    let mut conn = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let sizes: (usize, usize) = redis::pipe()
+        .hlen(format!("redrust:{ns}:tasks"))
+        .llen(format!("redrust:{ns}:pending"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(sizes, (1024, 1024));
+}
+
+#[tokio::test]
+#[ignore = "requires REDRUST_TEST_REDIS_URL"]
+async fn redis_rejects_corrupt_state_before_writing() {
+    use redis::AsyncCommands;
+    let (app, url, ns) = isolated();
+    let mut conn = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let queue = format!("redrust:{ns}:pending");
+    let hash = format!("redrust:{ns}:tasks");
+    let _: () = conn.set(&queue, "wrong type").await.unwrap();
+    call(&app, "/tasks", sum(), 503).await;
+    assert_eq!(conn.hlen::<_, usize>(&hash).await.unwrap(), 0);
+    let _: () = conn.del(&queue).await.unwrap();
+    let task = call(&app, "/tasks", sum(), 201).await;
+    let id = task["id"].as_str().unwrap();
+    let raw: String = conn.hget(&hash, id).await.unwrap();
+    for (field, value) in [
+        ("attempts", json!(1)),
+        ("timeout_ms", json!(0)),
+        ("max_attempts", json!(11)),
+        ("status", json!("Succeeded")),
+    ] {
+        let mut broken: Value = serde_json::from_str(&raw).unwrap();
+        broken["view"][field] = value;
+        let _: () = conn.hset(&hash, id, broken.to_string()).await.unwrap();
+        call(&app, "/workers/claim", json!({"worker_id":"w"}), 503).await;
+        assert_eq!(conn.lindex::<_, String>(&queue, 0).await.unwrap(), id);
+        assert_eq!(
+            conn.hget::<_, _, String>(&hash, id).await.unwrap(),
+            broken.to_string()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires REDRUST_TEST_REDIS_URL"]
+async fn redis_preserves_running_claim_and_serializes_completions() {
+    let (app, url, ns) = isolated();
+    let task = call(&app, "/tasks", sum(), 201).await;
+    let claim = call(&app, "/workers/claim", json!({"worker_id":"w"}), 200).await;
+    let other = redis_app(&url, &ns).unwrap();
+    let path = format!("/tasks/{}", task["id"].as_str().unwrap());
+    assert_eq!(
+        call(&other, &path, Value::Null, 200).await["status"],
+        "Running"
+    );
+    let report = json!({"worker_id":"w","claim_token":claim["claim_token"],"outcome":{"type":"sum","total":3}});
+    let finish = |router: Router| {
+        router.oneshot(
+            Request::post(format!("{path}/complete"))
+                .header("content-type", "application/json")
+                .body(Body::from(report.to_string()))
+                .unwrap(),
+        )
+    };
+    let (a, b) = tokio::join!(finish(app), finish(other.clone()));
+    let mut codes = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    codes.sort();
+    assert_eq!(codes, [200, 409]);
+    let done = call(&other, &path, Value::Null, 200).await;
+    assert_eq!(done["attempts"], 1);
+    assert_eq!(done["result"], report["outcome"]);
 }

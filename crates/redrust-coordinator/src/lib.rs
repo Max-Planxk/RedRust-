@@ -1,4 +1,5 @@
-//! One process owns all tasks. No lock guard crosses an await.
+//! Phase 3 HTTP contract, shared lifecycle checks and selectable storage.
+mod storage;
 use axum::{
     Json, Router,
     extract::{
@@ -10,14 +11,12 @@ use axum::{
 };
 use redrust_core::{MAX_ABS_VALUE, Task, TaskKind, TaskStatus};
 use redrust_protocol::*;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex},
-};
+use std::{env, sync::Arc};
+use storage::{Backend, StoreError};
 use uuid::Uuid;
 
 const CAPACITY: usize = 1024;
-type Shared = Arc<Mutex<Store>>;
+type Shared = Arc<Backend>;
 type Error = (StatusCode, Json<ApiError>);
 type Body<T> = Result<Json<T>, JsonRejection>;
 type TaskPath = Result<Path<String>, PathRejection>;
@@ -51,10 +50,19 @@ fn check_worker(id: &str) -> Result<(), Error> {
     Ok(())
 }
 
-#[derive(Default)]
-struct Store {
-    tasks: BTreeMap<String, Entry>,
-    pending: VecDeque<String>,
+fn storage_error(e: StoreError) -> Error {
+    match e {
+        StoreError::Missing => error(StatusCode::NOT_FOUND, "unknown task"),
+        StoreError::Conflict => error(StatusCode::CONFLICT, "no matching active claim"),
+        StoreError::Invalid => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "outcome incompatible with payload",
+        ),
+        StoreError::Full => error(StatusCode::SERVICE_UNAVAILABLE, "task store full"),
+        StoreError::Unavailable => {
+            error(StatusCode::SERVICE_UNAVAILABLE, "task storage unavailable")
+        }
+    }
 }
 
 struct Entry {
@@ -78,15 +86,43 @@ impl Entry {
         }
     }
 
-    fn finish(&mut self, report: Completion) -> Result<TaskView, Error> {
+    fn start(&mut self, worker: &str) -> Result<(), StoreError> {
+        if self.task.status() != TaskStatus::Pending {
+            return Err(StoreError::Unavailable);
+        }
+        self.task
+            .transition_to(TaskStatus::Running)
+            .map_err(|_| StoreError::Unavailable)?;
+        self.worker_id = Some(worker.into());
+        Ok(())
+    }
+
+    fn assign(&mut self, worker: &str) -> Result<Claim, StoreError> {
+        let claim_token = Uuid::new_v4().to_string();
+        self.start(worker)?;
+        self.token = Some(claim_token.clone());
+        Ok(Claim {
+            id: self.task.id().into(),
+            payload: self.task.kind().into(),
+            timeout_ms: self.timeout_ms,
+            claim_token,
+        })
+    }
+
+    fn finish(&mut self, report: Completion) -> Result<TaskView, StoreError> {
         if self.task.status() != TaskStatus::Running
             || self.worker_id.as_ref() != Some(&report.worker_id)
             || self.token.as_ref() != Some(&report.claim_token)
         {
-            return Err(error(StatusCode::CONFLICT, "no matching active claim"));
+            return Err(StoreError::Conflict);
         }
+        self.apply(report.outcome)?;
+        Ok(self.view())
+    }
+
+    fn apply(&mut self, outcome: Outcome) -> Result<(), StoreError> {
         // Trust the local worker's computation, but check the result shape and bounds.
-        let status = match (self.task.kind(), report.outcome) {
+        let status = match (self.task.kind(), outcome) {
             (TaskKind::Sum { values }, Outcome::Sum { total })
                 if total.unsigned_abs() <= values.len() as u64 * MAX_ABS_VALUE as u64 =>
             {
@@ -111,24 +147,48 @@ impl Entry {
                 },
             ) => TaskStatus::Failed,
             _ => {
-                return Err(error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "outcome incompatible with payload",
-                ));
+                return Err(StoreError::Invalid);
             }
         };
         self.task
             .transition_to(status)
-            .expect("running task can finish");
-        self.result = Some(report.outcome);
+            .map_err(|_| StoreError::Unavailable)?;
+        self.result = Some(outcome);
         self.token = None;
-        Ok(self.view())
+        Ok(())
     }
 }
 
 pub fn app() -> Router {
+    router(Backend::default())
+}
+
+pub fn redis_app(url: &str, namespace: &str) -> Result<Router, &'static str> {
+    Backend::redis(url, namespace).map(router)
+}
+
+fn setting(name: &str, default: &str) -> Result<String, &'static str> {
+    match env::var(name) {
+        Ok(value) => Ok(value),
+        Err(env::VarError::NotPresent) => Ok(default.into()),
+        Err(_) => Err("invalid storage configuration"),
+    }
+}
+
+pub fn configured_app() -> Result<Router, &'static str> {
+    match setting("REDRUST_STORAGE", "memory")?.as_str() {
+        "memory" => Ok(app()),
+        "redis" => redis_app(
+            &setting("REDRUST_REDIS_URL", "redis://127.0.0.1:6379/")?,
+            &setting("REDRUST_NAMESPACE", "local")?,
+        ),
+        _ => Err("REDRUST_STORAGE must be memory or redis"),
+    }
+}
+
+fn router(backend: Backend) -> Router {
     Router::new()
-        .route("/health", get(async || Json(Health { ready: true })))
+        .route("/health", get(health))
         .route("/tasks", post(submit).get(list))
         .route("/tasks/{id}", get(detail))
         .route("/workers/claim", post(claim))
@@ -138,7 +198,12 @@ pub fn app() -> Router {
             error(StatusCode::METHOD_NOT_ALLOWED, "unsupported method")
         })
         .layer(DefaultBodyLimit::max(16 * 1024))
-        .with_state(Shared::default())
+        .with_state(Arc::new(backend))
+}
+
+async fn health(State(shared): State<Shared>) -> Result<Json<Health>, Error> {
+    shared.ready().await.map_err(storage_error)?;
+    Ok(Json(Health { ready: true }))
 }
 
 async fn submit(
@@ -163,35 +228,17 @@ async fn submit(
         result: None,
     };
     let view = entry.view();
-    let mut store = shared.lock().unwrap();
-    if store.tasks.len() >= CAPACITY {
-        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "task store full"));
-    }
-    store.pending.push_back(id.clone());
-    store.tasks.insert(id, entry);
+    shared.submit(entry).await.map_err(storage_error)?;
     Ok((StatusCode::CREATED, Json(view)))
 }
 
-async fn list(State(shared): State<Shared>) -> Json<Vec<TaskView>> {
-    Json(
-        shared
-            .lock()
-            .unwrap()
-            .tasks
-            .values()
-            .map(Entry::view)
-            .collect(),
-    )
-}
-
-fn missing() -> Error {
-    error(StatusCode::NOT_FOUND, "unknown task")
+async fn list(State(shared): State<Shared>) -> Result<Json<Vec<TaskView>>, Error> {
+    shared.list().await.map(Json).map_err(storage_error)
 }
 
 async fn detail(State(shared): State<Shared>, path: TaskPath) -> Result<Json<TaskView>, Error> {
     let id = task_id(path)?;
-    let store = shared.lock().unwrap();
-    Ok(Json(store.tasks.get(&id).ok_or_else(missing)?.view()))
+    shared.detail(&id).await.map(Json).map_err(storage_error)
 }
 
 async fn claim(
@@ -201,27 +248,14 @@ async fn claim(
     use axum::response::IntoResponse;
     let input = parse(body)?;
     check_worker(&input.worker_id)?;
-    let assigned = {
-        let mut store = shared.lock().unwrap();
-        let Some(id) = store.pending.pop_front() else {
-            return Ok(StatusCode::NO_CONTENT.into_response());
-        };
-        let entry = store.tasks.get_mut(&id).expect("queued tasks are retained");
-        entry
-            .task
-            .transition_to(TaskStatus::Running)
-            .expect("only pending tasks are queued");
-        let claim_token = Uuid::new_v4().to_string();
-        entry.worker_id = Some(input.worker_id);
-        entry.token = Some(claim_token.clone());
-        Claim {
-            id,
-            payload: entry.task.kind().into(),
-            timeout_ms: entry.timeout_ms,
-            claim_token,
-        }
-    };
-    Ok(Json(assigned).into_response())
+    match shared
+        .claim(&input.worker_id)
+        .await
+        .map_err(storage_error)?
+    {
+        Some(assigned) => Ok(Json(assigned).into_response()),
+        None => Ok(StatusCode::NO_CONTENT.into_response()),
+    }
 }
 
 async fn complete(
@@ -232,7 +266,9 @@ async fn complete(
     let id = task_id(path)?;
     let report = parse(body)?;
     check_worker(&report.worker_id)?;
-    let mut store = shared.lock().unwrap();
-    let entry = store.tasks.get_mut(&id).ok_or_else(missing)?;
-    entry.finish(report).map(Json)
+    shared
+        .complete(&id, report)
+        .await
+        .map(Json)
+        .map_err(storage_error)
 }
