@@ -1,4 +1,5 @@
 //! Phase 3 HTTP contract, shared lifecycle checks and selectable storage.
+mod presence;
 mod storage;
 use axum::{
     Json, Router,
@@ -21,6 +22,8 @@ const DEFAULT_GRACE: u64 = 2000;
 struct Coordinator {
     store: Backend,
     grace_ms: u64,
+    presence: presence::Registry,
+    worker_token: Option<String>,
 }
 type Shared = Arc<Coordinator>;
 type Error = (StatusCode, Json<ApiError>);
@@ -231,11 +234,11 @@ impl Entry {
 }
 
 pub fn app() -> Router {
-    router(Backend::default(), DEFAULT_GRACE)
+    router(Backend::default(), DEFAULT_GRACE, None)
 }
 
 pub fn redis_app(url: &str, namespace: &str) -> Result<Router, &'static str> {
-    Ok(router(Backend::redis(url, namespace)?, DEFAULT_GRACE))
+    Ok(router(Backend::redis(url, namespace)?, DEFAULT_GRACE, None))
 }
 
 fn setting(name: &str, default: &str) -> Result<String, &'static str> {
@@ -247,24 +250,40 @@ fn setting(name: &str, default: &str) -> Result<String, &'static str> {
 }
 
 pub fn configured_app() -> Result<Router, &'static str> {
+    let private = worker_config::private_network()?;
+    let token = worker_config::token(private)?;
     let grace = setting("REDRUST_LEASE_GRACE_MS", "2000")?
         .parse::<u64>()
         .ok()
         .filter(|v| (100..=30000).contains(v))
         .ok_or("REDRUST_LEASE_GRACE_MS must be 100..=30000")?;
-    let backend = match setting("REDRUST_STORAGE", "memory")?.as_str() {
-        "memory" => Backend::default(),
-        "redis" => Backend::redis(
-            &setting("REDRUST_REDIS_URL", "redis://127.0.0.1:6379/")?,
-            &setting("REDRUST_NAMESPACE", "local")?,
-        )?,
-        _ => return Err("REDRUST_STORAGE must be memory or redis"),
+    let backend = if private {
+        if setting("REDRUST_STORAGE", "redis")? != "redis"
+            || env::var_os("REDRUST_REDIS_URL").is_some()
+        {
+            return Err("private mode uses only the dedicated Redis endpoint");
+        }
+        Backend::private_redis(&setting("REDRUST_NAMESPACE", "release")?)?
+    } else {
+        match setting("REDRUST_STORAGE", "memory")?.as_str() {
+            "memory" => Backend::default(),
+            "redis" => Backend::redis(
+                &setting("REDRUST_REDIS_URL", "redis://127.0.0.1:6379/")?,
+                &setting("REDRUST_NAMESPACE", "local")?,
+            )?,
+            _ => return Err("REDRUST_STORAGE must be memory or redis"),
+        }
     };
-    Ok(router(backend, grace))
+    Ok(router(backend, grace, token))
 }
 
-fn router(store: Backend, grace_ms: u64) -> Router {
-    let state = Arc::new(Coordinator { store, grace_ms });
+fn router(store: Backend, grace_ms: u64, worker_token: Option<String>) -> Router {
+    let state = Arc::new(Coordinator {
+        store,
+        grace_ms,
+        worker_token,
+        presence: presence::Registry::default(),
+    });
     let weak = Arc::downgrade(&state);
     tokio::spawn(async move {
         let mut delay = 100;
@@ -279,15 +298,27 @@ fn router(store: Backend, grace_ms: u64) -> Router {
             }
         }
     });
-    let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dashboard/dist");
+    let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .join("dashboard/dist");
+    let protected = Router::new()
+        .route("/workers/claim", post(claim))
+        .route("/workers/heartbeat", post(presence::heartbeat))
+        .route("/tasks/{id}/complete", post(complete))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            presence::authorize,
+        ));
     Router::new()
+        .merge(protected)
         .route_service("/", ServeFile::new(dist.join("index.html")))
         .nest_service("/assets", ServeDir::new(dist.join("assets")))
         .route("/health", get(health))
         .route("/tasks", post(submit).get(list))
         .route("/tasks/{id}", get(detail))
-        .route("/workers/claim", post(claim))
-        .route("/tasks/{id}/complete", post(complete))
+        .route("/workers", get(presence::list))
         .fallback(async || error(StatusCode::NOT_FOUND, "unknown route"))
         .method_not_allowed_fallback(async || {
             error(StatusCode::METHOD_NOT_ALLOWED, "unsupported method")

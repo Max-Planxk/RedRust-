@@ -1,6 +1,7 @@
 use redrust_core::Task;
 use redrust_protocol::*;
 use redrust_worker::{ExecutionError, ExecutionOutput, execute};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode, Url, redirect};
 use std::{env, error::Error, time::Duration};
 use tokio::time::sleep;
@@ -23,7 +24,17 @@ fn localhost(input: &str) -> Result<Url> {
     Ok(url)
 }
 
-fn options() -> Result<(Url, ClaimRequest)> {
+fn origin(input: &str, private: bool) -> Result<Url> {
+    if !private {
+        return localhost(input);
+    }
+    if input != format!("http://{}:8080", worker_config::PRIVATE_HOST) {
+        return Err("private workers require the dedicated coordinator endpoint".into());
+    }
+    Ok(Url::parse(input)?)
+}
+
+fn options(private: bool) -> Result<(Url, ClaimRequest)> {
     let usage = "usage: network-worker --coordinator http://127.0.0.1:8080 --worker-id NAME";
     let mut args = env::args().skip(1);
     let mut base = None;
@@ -31,7 +42,7 @@ fn options() -> Result<(Url, ClaimRequest)> {
     while let Some(flag) = args.next() {
         let value = args.next().ok_or(usage)?;
         match flag.as_str() {
-            "--coordinator" if base.is_none() => base = Some(localhost(&value)?),
+            "--coordinator" if base.is_none() => base = Some(origin(&value, private)?),
             "--worker-id" if worker.is_none() && valid_worker(&value) => worker = Some(value),
             _ => return Err(usage.into()),
         }
@@ -121,7 +132,10 @@ async fn poll(client: &Client, base: &Url, worker: &ClaimRequest) -> Result<bool
         client.post(endpoint.clone()).json(&report)
     })
     .await?;
-    if response.status() == StatusCode::CONFLICT {
+    if matches!(
+        response.status(),
+        StatusCode::CONFLICT | StatusCode::NOT_FOUND
+    ) {
         eprintln!(
             "{} discarded stale or duplicate report for {}",
             worker.worker_id,
@@ -137,31 +151,89 @@ async fn poll(client: &Client, base: &Url, worker: &ClaimRequest) -> Result<bool
     Ok(true)
 }
 
+async fn heartbeat(client: Client, endpoint: Url, worker: ClaimRequest) {
+    loop {
+        let response = client
+            .post(endpoint.clone())
+            .json(&worker)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await;
+        if !matches!(response, Ok(ref r) if r.status()==StatusCode::NO_CONTENT) {
+            eprintln!("Heartbeat not acknowledged");
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+}
+
+fn transient(error: &(dyn Error + 'static)) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+        e.is_connect()
+            || e.is_timeout()
+            || e.is_request()
+            || e.is_body()
+            || e.status().is_some_and(|s| s.is_server_error())
+    })
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let (base, worker) = options()?;
+    let private = worker_config::private_network()?;
+    let (base, worker) = options(private)?;
+    let mut headers = HeaderMap::new();
+    if let Some(secret) = worker_config::token(private)? {
+        let mut value = HeaderValue::from_str(&format!("Bearer {secret}"))?;
+        value.set_sensitive(true);
+        headers.insert(AUTHORIZATION, value);
+    }
     let client = Client::builder()
+        .default_headers(headers)
         .no_proxy()
         .redirect(redirect::Policy::none())
         .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(5))
         .build()?;
+    let pulse = tokio::spawn(heartbeat(
+        client.clone(),
+        base.join("workers/heartbeat")?,
+        ClaimRequest {
+            worker_id: worker.worker_id.clone(),
+        },
+    ));
     // Observe Ctrl+C independently; finish any in-flight claim and report first.
     let mut shutdown = tokio::spawn(tokio::signal::ctrl_c());
+    let mut pause = 500;
     while !shutdown.is_finished() {
-        if !poll(&client, &base, &worker).await? {
-            tokio::select! {
-                signal = &mut shutdown => { signal??; return Ok(()); }
-                _ = sleep(Duration::from_millis(500)) => {}
+        match poll(&client, &base, &worker).await {
+            Ok(worked) => {
+                pause = 500;
+                if worked {
+                    continue;
+                }
             }
+            Err(e) if transient(e.as_ref()) => {
+                // Begin a new poll after an outage. Never rerun a cached assignment.
+                pause = (pause * 2).min(5000);
+                eprintln!("Coordinator unavailable; next poll in {pause} ms");
+            }
+            Err(e) => return Err(e),
+        }
+        tokio::select! {
+            signal = &mut shutdown => { signal??; pulse.abort(); return Ok(()); }
+            _ = sleep(Duration::from_millis(pause)) => {}
         }
     }
+    pulse.abort();
     shutdown.await??;
     Ok(())
 }
 
 #[test]
 fn restricts_origin() {
+    assert!(origin("http://10.89.76.10:8080", true).is_ok());
+    assert!(origin("http://10.89.76.10:8080", false).is_err());
+    assert!(origin("http://10.89.77.11:6379", true).is_err());
+    assert!(origin("http://example.org", true).is_err());
     assert_eq!(
         localhost("http://localhost:8080").unwrap().as_str(),
         "http://127.0.0.1:8080/"

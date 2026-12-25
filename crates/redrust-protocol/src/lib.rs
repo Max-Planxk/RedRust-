@@ -2,6 +2,15 @@
 use redrust_core::{TaskKind, TaskStatus};
 use serde::{Deserialize, Serialize};
 
+pub mod worker_config;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkerPresence {
+    pub worker_id: String,
+    pub last_seen_ms: u64,
+    pub recently_seen: bool,
+}
+
 pub const MAX_TIMEOUT_MS: u64 = 60_000;
 
 pub fn valid_worker(id: &str) -> bool {

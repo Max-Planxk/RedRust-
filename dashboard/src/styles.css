@@ -105,6 +105,12 @@ h2 { font-size: 15px; letter-spacing: -.2px; font-weight: 600 }
 .roster b,.worker b { font-weight: 550 }
 .roster a > span:last-child { margin-left: auto; font-size: 12px; white-space: nowrap }
 .assigned { color: #8fbfff }
+.presence { margin-top: 4px }
+.presence strong { font-weight: 500 }
+.recent { color: #65d6ac }
+.stale { color: #eeb95f }
+.no-records { padding: 15px 21px; border-top: 1px solid var(--line) }
+.worker summary > div { min-width: 0 }
 .empty { display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--soft); gap: 6px; font-size: 13px; min-height: 188px; padding: 22px; text-align: center }
 .empty svg { margin-bottom: 6px; color: #8793a4 }
 .empty strong { color: #d5dce6; font-size: 14px; font-weight: 550 }

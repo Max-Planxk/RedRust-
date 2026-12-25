@@ -1,527 +1,253 @@
-# REDRUST — Phase 6: REDRUST Control Center
+# REDRUST · v1.0
 
-The React + TypeScript dashboard monitors the coordinator and submits typed
-Sum and Delay tasks. Everything runs on trusted IPv4 loopback. There is no
-authentication: keep the service local and do not forward its ports.
-
-## Start the dashboard
-
-From the workspace root with Rust and Node 22.12+ (tested on Node 22.23.4,
-npm 10.9.9):
-
-```sh
-cd dashboard
-npm install
-npm test
-npm run build
-cd ..
-cargo build --workspace
-REDRUST_STORAGE=memory target/debug/redrust-coordinator
-```
-
-Open **http://127.0.0.1:8080/**. Axum serves `dashboard/dist/index.html`
-at `/` and the built bundles under `/assets`. Rebuilding the frontend
-updates those files without recompiling Rust. Without a build, the UI
-returns 404 and the API and CLI workers still work. Navigation uses hash
-URLs (`/#/tasks`, `/#/workers`) to keep API paths separate.
-
-In two other terminals, from the workspace root:
-
-```sh
-target/debug/network-worker --coordinator http://127.0.0.1:8080 --worker-id alpha
-```
-
-```sh
-target/debug/network-worker --coordinator http://127.0.0.1:8080 --worker-id beta
-```
-
-Use **New task** to submit a sum (`12, -2, 32`), a delay, or a delay longer
-than its timeout to watch retries. Workers exit gracefully on Ctrl+C. For
-Redis persistence, use the Redis configuration below instead of the memory
-coordinator. Only one coordinator can use port 8080 at a time.
-
-For hot reload, leave Axum running and run `npm run dev` in `dashboard/`.
-Open **http://127.0.0.1:5173/**. Vite proxies the public monitoring and
-submission routes to Axum. No browser configuration or Redis URL is needed.
-
-## Dashboard architecture
+REDRUST is an educational Rust task queue. Submit a **Sum** or **Delay** in
+Control Center, follow it through a worker process, then interrupt the worker
+and watch a bounded retry. The same coordinator supports an in-memory demo
+and a persistent Redis queue. Tasks cannot contain shell commands or code.
 
 ```text
-React pages → useMonitor → typed HTTP client → Axum → memory or Redis
-     │                                         ↑
-     └────── validated POST /tasks ─────────────┘
-                          CLI workers → claim / complete
+Browser · React / TypeScript
+        │ same-origin JSON + static assets
+        ▼
+Axum coordinator ◄──── authenticated HTTP ──── Tokio workers alpha, beta
+        │   └── ephemeral heartbeat registry       (independent processes)
+        │
+        ├── memory: FIFO + task map
+        └── Redis: ready list + task hash + deadline index → AOF volume
 ```
 
-- Overview counts real tasks by status and splits Pending into ready and
-  delayed using `retry_at_ms`. Chart percentages use all retained tasks.
-  The queue prioritizes running and pending tasks; the API has no creation
-  timestamp. Click a status card to filter the task list.
-- Tasks searches IDs and worker names, filters by status and paginates
-  results. The detail dialog shows the UUID, attempts, timeout, assignment,
-  deadlines, last failure and typed outcome. Form validation mirrors core
-  bounds. Submission is single-flight and never automatically retried.
-- Workers groups the current `worker_id` values on task records. An active
-  assignment means Running. There are no heartbeats. Requeue clears the
-  previous owner, so this view cannot reconstruct every previous attempt.
-- Visible tabs read `GET /health`, `GET /tasks` and, when selected,
-  `GET /tasks/{id}` sequentially. Each poll finishes before scheduling
-  the next one second later. Hidden tabs abort polling; returning refreshes
-  immediately. Failed polls back off up to 16 seconds. The last complete
-  snapshot stays visible and is marked stale on failure or after four
-  seconds without a refresh. Initial loading and outages show no invented
-  counts. The readiness check covers coordinator storage; the existing API
-  does not identify which backend is configured.
-- Deadlines come from the coordinator. Browser-local countdowns are
-  approximate because Redis uses server time and memory uses an anchored
-  monotonic clock. A countdown reaching zero never changes task state in
-  the UI. No private claim token, Redis secret or new persisted field is
-  required. All icons and styles ship locally.
+The dependency-free core validates transitions. Serde defines the wire types,
+Tokio schedules execution and recovery, and Redis Lua scripts serialize
+competing updates. Vite builds the dashboard. Axum serves it at `/` when
+assets exist; the API also runs without a frontend build.
 
-## Browser verification
+## Quick start: persistent container demo
 
-Use a **dedicated** Redis instance as described below, a fresh namespace,
-the built dashboard and no other workers. From the workspace root:
+Use Linux with Git, Bash, Python 3, curl 7.82+ and rootless Podman with
+Netavark and secrets support (tested with Podman 6.2.1 on x86-64).
+Reserve loopback port 18080 and the `10.89.76.0/24` and
+`10.89.77.0/24` subnets. Image and dependency downloads require network access.
+Run from the repository root after checking out the revision you want to build:
 
-```sh
-REDRUST_STORAGE=redis REDRUST_REDIS_URL=redis://127.0.0.1:16389/ \
-  REDRUST_NAMESPACE="browser-$(date +%s)" REDRUST_LEASE_GRACE_MS=500 \
-  target/debug/redrust-coordinator
+```bash
+git clone https://github.com/Max-Planxk/RedRust-.git RedRust
+cd RedRust
+bash scripts/stack.sh build
+bash scripts/stack.sh start
+curl --noproxy '*' -fsS http://127.0.0.1:18080/health
 ```
 
-In a second terminal:
+Open **[Control Center](http://127.0.0.1:18080/)** and select **New task**.
+Try a 6,500 ms delay with an 8,500 ms timeout and two total attempts. Open
+**Workers** to see last-seen times updating during execution.
 
-```sh
-cd dashboard
-CHROME_BIN=/path/to/local/chrome npm run test:browser
+```bash
+bash scripts/stack.sh logs coordinator
+bash scripts/stack.sh logs alpha       # also beta or redis
+podman port redrust-v1-coordinator    # 8080/tcp -> 127.0.0.1:18080
+podman port redrust-v1-redis          # no mapping
+bash scripts/stack.sh restart         # recreate containers with retained data
+bash scripts/stack.sh stop            # stop workers first; keep AOF and secret
 ```
 
-The Playwright Core script uses an existing Chrome/Chromium executable.
-It starts CLI workers, kills its own alpha worker during a task, verifies
-reassignment, submits tasks through the UI and exercises filtering, keyboard
-dismissal, stale-data handling and reconnection. It stops its own workers.
-The task records remain in the test namespace. Generated screenshots are
-local and ignored by Git: `dashboard/screenshots/overview.png`, `mobile.png`,
-`recovery.png`, `workers-mobile.png` and `tasks-mobile.png`.
+`start` refuses existing container names. After a partial start inspect logs,
+then use `stop` before retrying. The script checks ownership labels and leaves
+the named `redrust-v1-aof` volume, networks and `redrust-v1-worker` Podman
+secret in place. Rebuild and restart after source changes. The multi-stage
+Containerfile pins base images by digest and uses `cargo build --locked` and
+`npm ci`. Runtime containers run as non-root with dropped capabilities.
 
-Verified with Chrome for Testing 159 at 1440×960, 390×844 and 320×720.
-The UI showed sum 42 and a 1,800 ms delay succeeding on attempt 1,
-a 1,000 ms delay with a 100 ms timeout failing on attempt 2, and a
-2,500 ms delay succeeding on beta's second attempt after alpha was killed.
-A separate controlled Redis outage check preserved the last snapshot,
-displayed a 503 warning and returned to Live after restart. The browser
-test uses temporary offline mode to exercise the stale state without
-stopping any service. The frontend suite passed 9 tests; the Rust suite
-passed 24 default tests and 8 separately enabled Redis tests.
+Only the coordinator connects to both internal networks. Rootless Podman
+can target either interface for loopback forwarding, so Axum listens on
+port 8080 at both fixed `.10` addresses. Workers use the internal API
+bridge at `10.89.76.10:8080`; Redis listens on the separate internal data
+bridge at `10.89.77.11:6379`. Neither workers nor browsers need Redis access.
+`REDRUST_NETWORK=private` selects these exact endpoints and requires worker
+authentication. The script generates 32 random bytes once and mounts their
+hex encoding read-only in Rust containers. Keep the Podman account trusted.
 
-## Phase 5: task leases, bounded retries and crash recovery
+## Local development
 
-The coordinator supports two storage backends. Both serve the same Phase 3
-HTTP routes, JSON types, validation rules and status codes. `redrust-core`
-remains dependency-free. Workers still use the HTTP API and the Tokio executor.
+Use Rust 1.95.0 with Cargo, rustfmt and Clippy, Node 22.22.0 and npm 10.
+The following commands use the default memory store and trusted localhost:
 
-## Crash recovery demonstration
-
-Run from the workspace root on Linux with Rust, Python 3, rootless Podman
-and free loopback ports 8080 and 16390. Run the demos one at a time.
-
-```sh
-python3 demo-phase5.py
-```
-
-This creates a dedicated Redis 7.4 container with an anonymous AOF volume.
-The script submits a 1,500 ms Delay with a 3,000 ms timeout, 500 ms grace
-and two attempts. After confirming ownership over HTTP it kills its own
-alpha process. It restarts both the coordinator and Redis during the lease
-and again during backoff, checking the stored deadlines and FIFO. The test
-harness reads alpha's original token privately from its isolated Redis hash
-to simulate a late completion. Workers only use HTTP. The script cleans up
-its child processes, container and volume.
-
-Observed output (excluding worker and listener logs):
-
-```text
-alpha killed during attempt 1
-Running lease survived coordinator and Redis AOF restart
-lease_expired: Pending, attempt count still 1
-Retry deadline survived AOF restart; one ready FIFO entry
-beta succeeded on attempt 2; stale alpha reports rejected (409)
-timed_out: Failed after 2 attempts; no remaining deadlines
-```
-
-## Scheduling and guarantees
-
-```text
-                       claim: fresh token, lease, attempts += 1
-  ready FIFO (Pending) ────────────────────────────────────────► Running
-         ▲                                                        │
-         │                                        success ────────┤──► Succeeded
-         │                                                        │
-         │                                    timeout, expiry or permanent failure
-         │                                                        ▼
-         │                                                       Failed
-         │                                                        │
-         │                                retryable and budget remains
-         │                                                        ▼
-         └──────── scheduler promotes when due ───── delayed (Pending)
-```
-
-**Lease and fencing.** A lease is the time window in which a worker owns an
-attempt. It lasts `timeout_ms + REDRUST_LEASE_GRACE_MS` from claim. A fixed
-window works because the task types have bounded inputs and execution times.
-Grace allows for request delivery, scheduling and reporting. There are no
-heartbeats or extensions. Every assignment gets a new random token, even
-when the same worker claims the task again. Checking worker ID, token,
-Running status and `now < lease_expires_at_ms` fences off obsolete attempts.
-An expired completion receives 409 even before the next scheduler pass.
-
-**Retry policy.** `timed_out` and coordinator-generated `lease_expired` are
-retryable. A worker attempting to report `lease_expired` receives 422 for
-an otherwise valid claim. `sum_overflow` is permanent. Successful tasks and
-failures with exhausted budgets stay terminal. For a retry, the coordinator
-applies `Running → Failed → Pending`, clears owner, token, lease and result,
-and retains `last_failure`. The wait after attempt `n` is
-`min(500 × 2^(n-1), 8000)` ms: 500, 1000, 2000, 4000, then 8000. Only the
-next claim consumes another attempt. Retries reuse the original payload and
-timeout; a consistently overlong Delay will exhaust its budget.
-
-Task summaries add three nullable fields: `lease_expires_at_ms`, `retry_at_ms`
-(Unix milliseconds) and `last_failure` (retained even after later success).
-A delayed retry is Pending with `retry_at_ms` set and is absent from the ready
-FIFO. A successful completion request can therefore return HTTP 200 with
-status Pending and a null result when a retry has been scheduled.
-
-**Scheduler.** Tokio checks up to 32 due entries per pass, waiting 100 ms
-between passes. Storage errors are logged and double the wait up to 5 seconds;
-a successful scan resets it. Memory uses a Unix-time anchor plus Tokio's
-monotonic clock, which tests pause and advance. Redis uses `TIME` inside
-Lua for both scheduling and deadline checks. A sorted set stores one score
-per active deadline. The scheduler reads a bounded range, then rechecks the
-exact task record, score and current time atomically for each transition.
-Several schedulers can inspect the same deadline; only one can commit it.
-
-**Delivery limits.** REDRUST provides bounded, at-least-once-style recovery.
-Exactly-once execution is not guaranteed. A worker may finish just before a
-lost report or a process pause, and another worker can execute that task
-again. Fencing protects the accepted result; it cannot stop an old process
-or undo side effects. Lost claim responses can consume attempts without any
-execution. Recovery needs a running coordinator, available storage and workers.
-Scheduler backlog, Redis clock changes and network delays affect timing.
-Memory state disappears on restart. Redis persistence depends on its volume
-and durability settings. Before upgrading a Phase 4 namespace, drain Running
-tasks or use a fresh namespace: legacy Running records have no lease and
-fail validation. Pending and terminal Phase 4 records remain readable.
-
-## Quick persistence and two-worker check
-
-From the workspace root on Linux with Rust, Python 3, rootless Podman and
-ports 8080 and 16390 free:
-
-```sh
-python3 demo-phase4.py
-```
-
-This builds the binaries, starts a private Redis 7.4 container with an
-anonymous AOF volume and creates four tasks. It compares all task summaries
-before and after a coordinator restart, stops Redis with the coordinator
-still running, checks the outage responses, restarts Redis on the same
-volume and compares the summaries again. Two independent workers then drain
-the queue. The script checks the worker IDs, typed results and attempt counts
-and removes its own container and anonymous volume on exit.
-
-Observed output (worker logs and process IDs omitted):
-
-```text
-Coordinator restart: 3 Pending, 1 Succeeded preserved
-Redis offline: /health and /tasks returned JSON 503
-Redis AOF restart: identical tasks
-All four typed results verified; timeout exhausted two attempts
-```
-
-The first completed sum and the worker sum both returned 42. The 2,000 ms
-delay succeeded; the 3,000 ms delay timed out at 1,000 ms twice.
-
-## Configuration and persistent local setup
-
-| Environment variable | Default | Meaning |
-|---|---|---|
-| `REDRUST_STORAGE` | `memory` | `memory` for the original demo or `redis` for persistence |
-| `REDRUST_REDIS_URL` | `redis://127.0.0.1:6379/` | Redis 7+ on 127.0.0.1 or localhost |
-| `REDRUST_NAMESPACE` | `local` | 1–64 ASCII letters, digits, `.`, `_` or `-` |
-| `REDRUST_LEASE_GRACE_MS` | `2000` | Additional time per lease, 100–30,000 ms |
-
-Invalid configuration fails at startup. With Redis selected, the coordinator
-can start while Redis is down. It opens a Tokio Redis connection per operation
-(1 s connect and 2 s response timeouts). `/health` checks access to the list,
-hash and sorted set and write permissions. Backend outages return HTTP 503 with
-`{"error":"task storage unavailable"}`. There is no fallback to memory.
-Keep credentials out of source control and pass configuration only to the
-coordinator. Use this setup on a trusted local machine.
-
-For a reusable **dedicated** instance, use an unused name, volume and port:
-
-```sh
-podman run -d --name redrust-local --network host \
-  -v redrust-local-data:/data docker.io/library/redis:7.4-alpine \
-  redis-server --bind 127.0.0.1 --port 16389 --dir /data \
-  --appendonly yes --appendfsync always --save ''
-podman exec redrust-local redis-cli -p 16389 PING
-podman exec redrust-local redis-cli -p 16389 INFO persistence
-
-REDRUST_STORAGE=redis REDRUST_REDIS_URL=redis://127.0.0.1:16389/ \
-  REDRUST_NAMESPACE=local cargo run -p redrust-coordinator
-```
-
-Use the curl and worker commands below in another terminal. Stop the
-coordinator with Ctrl+C and repeat the same command to read the same tasks.
-To restart just this Redis instance:
-
-```sh
-podman stop redrust-local
-podman start redrust-local
-```
-
-The append-only file (AOF) logs mutations to `/data`. Redis replays the log
-when starting again. `appendfsync always` requests disk synchronization for
-each write batch, trading throughput for durability. Scheduled snapshots are
-disabled here. Keep the volume, URL, database and namespace the same to reuse
-the data. Stopping the container preserves its named volume.
-
-## Storage layout and atomicity
-
-`crates/redrust-coordinator/src/storage.rs` dispatches to the mutex-protected
-memory store or the async Redis backend in `storage/persistent.rs`. Each
-namespace has three keys:
-
-| Key | Redis type | Contents |
-|---|---|---|
-| `redrust:<namespace>:pending` | List | FIFO of task UUIDs; append at the right, claim at the left |
-| `redrust:<namespace>:tasks` | Hash | UUID → JSON record containing `payload`, private `claim_token` and `view` (including lease, retry deadline, last failure and typed result) |
-| `redrust:<namespace>:deadlines` | Sorted set | UUID scored by lease expiry or retry eligibility; ready and terminal tasks have no score |
-
-Reads rebuild each task through `Task::new`, replay legal transitions and
-check attempts, status, worker, token and outcome. Invalid records fail closed.
-The hash contains all states, so completed tasks still occupy capacity.
-Listing reads the bounded hash and sorts by ID; FIFO order comes from the list.
-
-Redis runs each Lua script without interleaving other clients. Scripts cannot
-roll back earlier commands on runtime errors, so the coordinator validates
-and serializes the candidate first. Scripts check key types and preflight
-permissions for subsequent writes before the first mutation.
-
-1. **Submit:** check hash size, ID uniqueness and queue length, then `HSET`
-   the Pending record and `RPUSH` its ID in one script.
-2. **Claim:** inspect the head without popping. Rust validates the record,
-   performs `Pending → Running` once and prepares the worker ID and token.
-   Lua compares both the current head and the exact original record bytes
-   before storing the updated record, indexing its lease and popping the head atomically. If
-   another worker won, examine the new head. This consumes no extra attempt.
-3. **Complete:** Rust verifies Running status, worker, token and typed outcome.
-   Lua checks expiry, replaces only the exact record that passed those checks
-   and removes or replaces the deadline. A concurrent
-   completion changes those bytes, so the loser receives 409. A terminal
-    record has no active token.
-4. **Recover:** `storage/update.lua` uses the same conditional update for
-   expiry or promotion. Promotion checks FIFO absence, clears the retry
-   deadline and appends once. A future deadline cannot be processed early.
-
-Workers must use HTTP: direct Redis access would expose claim tokens and
-allow writes outside the coordinator's validation and scheduling rules.
-The demo assumes a dedicated standalone Redis instance with no eviction,
-expiry or external edits. A lost response can leave a committed operation
-with an unknown outcome. Persistence does not provide exactly-once execution.
-
-## Verification
-
-```sh
-cargo fmt --all
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --workspace
-```
-
-The default suite covers memory and unavailable Redis. Eight live tests are
-opt-in. With the dedicated Redis above running, each uses a fresh UUID
-namespace. Test keys remain in that dedicated instance; no database is flushed.
-
-```sh
-REDRUST_TEST_REDIS_URL=redis://127.0.0.1:16389/ \
-  cargo test -p redrust-coordinator -- --ignored
-
-# Reuse the original two-worker demo on an empty Redis namespace (8080 free).
-REDRUST_STORAGE=redis REDRUST_REDIS_URL=redis://127.0.0.1:16389/ \
-  REDRUST_NAMESPACE="demo-$(date +%s)" bash demo-phase3.sh
-```
-
-The live suite covers FIFO and completion checks, 16 simultaneous claims,
-concurrent completions across coordinator instances, corrupt records and
-wrong key types, contention for the last of 1,024 slots, durable retries,
-competing schedulers and a completion racing expiry. The Python demos add
-real process restarts and AOF checks.
-
-Phase 5 verification: `cargo test --workspace` passed 24 tests with 8
-opt-in tests ignored. The separate live Redis command passed all 8 (one
-storage race and seven HTTP tests). Formatting, Clippy with warnings denied,
-the workspace build and the Phase 3–5 demonstrations passed.
-
-## Phase 3 two-worker demo (memory)
-
-From the workspace root, with port 8080 free and curl 7.82+:
-
-```sh
-REDRUST_STORAGE=memory bash demo-phase3.sh
-```
-
-The script builds the workspace, starts a fresh coordinator, queues two delays
-and a sum, and starts two independent worker processes. Look for two different
-worker IDs on the `Running` tasks, then a successful delay, a `timed_out`
-failure and a sum of 42. The timeout takes two attempts, the others one. The script stops all
-three processes on exit. Scheduling determines which worker claims first.
-
-To run interactively, start the coordinator in one terminal:
-
-```sh
-cargo build --workspace
+```bash
+cargo build --locked --workspace
+(cd dashboard && npm ci && npm run build)
 target/debug/redrust-coordinator
 ```
 
-In a second terminal:
+In separate terminals from the same checkout:
 
-```sh
-base=http://127.0.0.1:8080
-curl --noproxy '*' "$base/health"
-curl --noproxy '*' "$base/tasks" --json '{"payload":{"type":"delay","milliseconds":5000},"timeout_ms":6000,"max_attempts":2}'
-curl --noproxy '*' "$base/tasks" --json '{"payload":{"type":"sum","values":[12,-2,32]},"timeout_ms":1000,"max_attempts":1}'
-target/debug/network-worker --coordinator "$base" --worker-id alpha &
-a=$!
-target/debug/network-worker --coordinator "$base" --worker-id beta &
-b=$!
-curl --noproxy '*' "$base/tasks"
-sleep 6
-curl --noproxy '*' "$base/tasks"
-# Substitute an id from the submission response:
-curl --noproxy '*' "$base/tasks/REPLACE_WITH_ID"
-kill -INT "$a" "$b"
+```bash
+target/debug/network-worker --coordinator http://127.0.0.1:8080 --worker-id alpha
+target/debug/network-worker --coordinator http://127.0.0.1:8080 --worker-id beta
 ```
 
-Stop the coordinator with Ctrl+C after workers finish. Give each process a
-distinct ID (1–64 ASCII letters, digits, `.`, `_` or `-`); there is no worker
-registry. Use only on a trusted machine. The server binds exclusively to
-127.0.0.1:8080. Workers accept HTTP origins on 127.0.0.1 or localhost,
-normalize to IPv4 loopback, and disable redirects and proxies.
+Open http://127.0.0.1:8080/ or run `(cd dashboard && npm run dev)` for
+the loopback Vite proxy on port 5173 targeting port 8080. Ctrl+C stops
+each process; workers finish current work first. `cargo run --locked -p
+redrust-worker` runs the standalone executor demo without a coordinator.
 
-## HTTP and state ownership
+| Setting | Local default | Meaning |
+|---|---|---|
+| `REDRUST_NETWORK` | `local` | Loopback only; reserve `private` for the script |
+| `REDRUST_PORT` | `8080` | Local coordinator TCP port |
+| `REDRUST_STORAGE` | `memory` | Set `redis` for dedicated standalone Redis 7+ |
+| `REDRUST_REDIS_URL` | `redis://127.0.0.1:6379/` | Local Redis only |
+| `REDRUST_NAMESPACE` | `local` | Key partition; container default `release` |
+| `REDRUST_LEASE_GRACE_MS` | `2000` | Additional 100–30,000 ms per attempt |
+| `REDRUST_WORKER_TOKEN_FILE` | unset | Path to shared 64-hex-character secret |
+| `REDRUST_WORKER_TOKEN` | unset | Alternative environment value; never set both |
 
-Axum's router selects a handler by HTTP method and path. `Path` extracts
-the task ID, `State` supplies the shared store and `Json` converts between
-HTTP bodies and Serde data transfer objects (DTOs) in `redrust-protocol`.
-The `type` field selects a payload or outcome variant. Request DTOs reject
-unknown fields; callers cannot supply attempt counts or run commands.
+### Two machines over an authorized SSH connection
 
-| Route | Successful response |
+Use only trusted hosts with existing SSH access and verified host keys.
+This example uses a separate local coordinator on machine A. Generate a
+fresh token **outside the repository**, in a new file:
+
+```bash
+mkdir -p "$HOME/.config/redrust"
+export REDRUST_WORKER_TOKEN_FILE="$HOME/.config/redrust/demo.token"
+python3 - <<'PY'
+import os, secrets
+os.umask(0o077)
+with open(os.environ["REDRUST_WORKER_TOKEN_FILE"], "x") as f:
+    f.write(secrets.token_hex(32))
+PY
+REDRUST_PORT=18081 target/debug/redrust-coordinator
+```
+
+Provision the same file on B through an approved encrypted secret transfer,
+mode 0600. Never paste the token into arguments, logs, Git or frontend
+settings. On B, replace `authorized-host-A` with your existing SSH alias:
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18082:127.0.0.1:18081 authorized-host-A
+```
+
+In a second terminal on B, from the built checkout:
+
+```bash
+export REDRUST_WORKER_TOKEN_FILE="$HOME/.config/redrust/demo.token"
+target/debug/network-worker --coordinator http://127.0.0.1:18082 --worker-id machine-b
+```
+
+On A submit at http://127.0.0.1:18081/ and check `machine-b` under Workers.
+Stop the worker, tunnel and coordinator with Ctrl+C. Redis, if selected,
+stays on A's loopback. No firewall changes or public listeners are needed.
+This physical two-host procedure remains unverified.
+
+## HTTP API
+
+```bash
+base=http://127.0.0.1:18080
+curl --noproxy '*' "$base/tasks" --json '{"payload":{"type":"sum","values":[12,-2,32]},"timeout_ms":1000,"max_attempts":2}'
+curl --noproxy '*' "$base/tasks" --json '{"payload":{"type":"delay","milliseconds":1000},"timeout_ms":100,"max_attempts":2}'
+curl --noproxy '*' "$base/tasks"
+curl --noproxy '*' "$base/workers"
+```
+
+| Request | Response |
 |---|---|
-| `GET /health` | 200 `{"ready":true}` |
-| `POST /tasks` | 201 Pending task with generated UUID |
-| `GET /tasks`, `GET /tasks/{id}` | 200 task summaries or one summary, including `result` (initially null) |
-| `POST /workers/claim` | 200 claim or 204 with no body when empty |
-| `POST /tasks/{id}/complete` | 200 updated task with a terminal result or delayed retry |
+| `GET /health` | Readiness; storage failure returns 503 |
+| `POST /tasks` | 201 task view with generated UUID |
+| `GET /tasks`, `GET /tasks/{id}` | Retained views or one task |
+| `GET /workers` | Array of `worker_id`, `last_seen_ms` (Unix time), `recently_seen` |
+| `POST /workers/heartbeat` | `{"worker_id":"alpha"}` → 204 |
+| `POST /workers/claim` | Same input → 200 assignment with private claim token, or 204 empty |
+| `POST /tasks/{id}/complete` | `worker_id`, `claim_token`, typed `outcome` → 200 updated view |
 
-For example, `{"worker_id":"alpha"}` claims the oldest pending task. The
-response includes `id`, `payload`, `timeout_ms` and a fresh UUID `claim_token`.
-Only the claim response exposes the token. A completion for the example sum:
+When configured, the last three routes require `Authorization: Bearer <secret>`
+and reject missing or wrong credentials with 401 before mutation. The shared
+secret authenticates trusted workers as a group. A distinct per-attempt
+claim token fences completion. The dashboard never needs either credential.
+Read and submission routes have no user authentication. Keep HTTP on trusted
+loopback or the isolated demo networks; use an encrypted tunnel between hosts.
 
-```json
-{"worker_id":"alpha","claim_token":"REPLACE_WITH_TOKEN","outcome":{"type":"sum","total":42}}
+JSON bodies are limited to 16 KiB (413). Invalid fields return 422. IDs for
+workers and namespaces use 1–64 ASCII letters, digits, `.`, `_` or `-`.
+Sum accepts 1–1,000 integers within ±1,000,000. Delay and `timeout_ms` each
+allow 1–60,000 ms. Total attempts range from 1 to 10.
+
+## Execution and failure semantics
+
+- A FIFO claim moves Pending to Running, increments attempts and sets a lease
+  of `timeout_ms + grace` from claim. The worker enforces its own execution
+  timeout. A report must match the running owner and token and arrive before
+  expiry. Stale or duplicate completions return 409.
+- Timeout and lease expiry retry while budget remains. After attempt `n`,
+  backoff is `min(500 × 2^(n−1), 8000)` ms. Pending retries retain
+  `last_failure` and wait for `retry_at_ms`. Overflow is permanent. Exhausted
+  tasks stay Failed. The scheduler processes up to 32 due entries per pass.
+- **Bounded, at-least-once-style recovery:** a lost report can cause duplicate
+  execution. A claim can consume an attempt before work begins. Success and
+  exactly-once execution are not guaranteed. Workers are trusted to compute
+  results honestly.
+- Workers send a heartbeat independently of execution, waiting two seconds
+  between requests with a two-second request timeout. The coordinator keeps
+  up to 256 IDs in memory, marks them stale at 10 seconds and discards them
+  at 60 seconds on access. Workers re-register after restart. A pulse means
+  recent contact only; it never extends a lease, consumes an attempt or proves
+  completion. Task history can outlive presence.
+- Each store retains up to 1,024 tasks including terminal records. Full
+  capacity returns 503. There is no automatic task deletion. Use a fresh
+  namespace for a new dataset. Memory state disappears on restart. Redis
+  uses server time, a ready list, a task hash and a sorted deadline set.
+  The demo uses `appendonly yes`, `appendfsync always` and no eviction.
+  Redis replays its append-only file on startup; durability depends on
+  storage and volume retention. This single-node setup has no failover.
+- Visible dashboard tabs poll about once per second, back off on errors and
+  retain a stale snapshot. Countdown estimates depend on local clock accuracy;
+  short transitions can occur between polls.
+
+## Verification
+
+From the root, use a **dedicated disposable** Redis for integration tests.
+The following separate test instance binds only host loopback. It is unrelated
+to the private release stack. Reserve ports 16391 and 18081 first.
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+(cd dashboard && npm ci && npm test && npm run build)
+test_redis=$(podman run -d --network host -v /data \
+  docker.io/library/redis@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe \
+  redis-server --bind 127.0.0.1 --port 16391 --save '')
+REDRUST_TEST_REDIS_URL=redis://127.0.0.1:16391/ cargo test --locked -p redrust-coordinator -- --ignored
+REDRUST_PORT=18081 REDRUST_STORAGE=redis REDRUST_NAMESPACE=releasebrowser \
+  REDRUST_REDIS_URL=redis://127.0.0.1:16391/ REDRUST_LEASE_GRACE_MS=500 target/debug/redrust-coordinator
 ```
 
-Other outcomes include `{"type":"delay","milliseconds":5000}` and
-`{"type":"failed","reason":"timed_out"}`. The coordinator checks ownership,
-Running status and outcome compatibility. It trusts workers to compute totals
-and report execution errors honestly. Tokens correlate claims; the service
-has no user authentication.
+For optional browser checks set `CHROME_BIN` to an existing Chrome/Chromium
+executable. Use a second terminal, no external workers or unfinished jobs:
 
-Errors have form `{"error":"..."}`: 400 malformed JSON, 404 missing task or
-route, 405 wrong method, 409 mismatched or inactive claim, 413 body over
-16 KiB, 415 missing JSON content type, 422 invalid fields or bounds, and
-503 when all 1,024 task slots are occupied or storage is unavailable.
-`timeout_ms` is 1–60,000; core payload and budget limits follow below.
-
-In memory mode, a shared mutex gives handlers exclusive access
-to the FIFO and task map together. Removing a queue entry, marking it Running
-and recording its owner and token happen in one critical section. Completion
-checks and updates use the same mutex. No network wait or execution holds it.
-Only the coordinator's transition to Running counts toward `max_attempts`.
-Each worker builds a temporary one-attempt task for the existing Tokio
-executor and sends back just the outcome and claim credentials.
-
-Workers wait 500 ms after an empty claim, limit each HTTP request to 5 s
-and finish an in-flight poll and report on Ctrl+C. They allow two additional
-HTTP attempts after 200 and 400 ms for connection failures or a 503 on claim,
-and transport errors or 5xx on completion. Retransmission uses the same report
-and token without rerunning the executor. A 409 discards the stale or duplicate
-report and resumes polling. Other permanent errors or exhausted HTTP retries
-stop the worker. An ambiguous claim with no usable response is never executed.
-
-## Task model
-
-`redrust-core` is a standard-library-only Rust library. It validates tasks and
-tracks their state in memory. It does not run tasks, store them or accept code.
-
-`Task::new` takes a caller-supplied nonblank ID (up to 64 UTF-8 bytes), a
-`TaskKind` and a limit of 1–10 total attempts. ID uniqueness is up to the caller.
-
-- `Sum`: 1–1,000 signed integers, each from −1,000,000 to 1,000,000 inclusive.
-  Even the largest possible total fits in `i64`.
-- `Delay`: 1–60,000 milliseconds of simulated work.
-
-Tasks start `Pending` with zero attempts. `transition_to` allows:
-
-```text
-Pending → Running → Succeeded
-             ↓
-           Failed → Pending (only if attempts remain)
+```bash
+export CHROME_BIN=/absolute/path/to/chrome
+(cd dashboard && REDRUST_PORT=18081 npm run test:browser)
 ```
 
-Entering `Running` counts one attempt, including the first run. A rejected
-transition returns a `TaskError` and leaves the task unchanged.
+Stop the test coordinator with Ctrl+C and run `podman rm -fv "$test_redis"`
+in its original shell. For the **idle container demo only**, run
+`(cd dashboard && node tests/stack.mjs)` with `CHROME_BIN` set. It submits
+two tasks, kills one worker, restarts the coordinator, restores the worker
+and restarts Redis. It leaves completed tasks and ignored local screenshots.
 
-## Local worker
+The GitHub Actions workflow runs Rust and frontend checks on pushes and pull
+requests with a separate Redis service. Browser and Podman demos are local.
 
-`redrust-worker` provides `execute(&mut task, limit).await` on a Tokio runtime
-with timers enabled. A zero `Duration` or an invalid start leaves the task
-unchanged. Each accepted call starts exactly one attempt:
+## Source map
 
-- `Sum` uses checked `i64` addition and returns `ExecutionOutput::Sum(total)`.
-- `Delay` awaits `tokio::time::sleep` and returns the requested milliseconds.
-
-Success sets `Succeeded`. Overflow or a timeout sets `Failed` and returns an
-`ExecutionError`. Tokio drops the inner future on timeout. Timeouts are
-cooperative: the bounded sum runs without yielding and cannot be interrupted
-mid-calculation.
-
-In the standalone execution library retries remain explicit. After a timeout, a caller can use a longer limit:
-
-```rust
-task.transition_to(TaskStatus::Pending)?; // fails if attempts are exhausted
-let output = execute(&mut task, Duration::from_secs(2)).await?;
-```
-
-Cancelling the outer `execute` future after it starts can leave the task
-`Running`. A process crash loses local state. In network mode the coordinator
-tracks its own copy and detects missing reports through lease expiry.
-
-## Run locally
-
-From the workspace root with stable Rust (edition 2024):
-
-```sh
-cargo fmt --all
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo run -p redrust-worker
-```
-
-The demo uses `tokio::join!` to poll three independent futures concurrently
-on one thread. A sum and a 200 ms delay succeed; a 2 s delay times out after
-100 ms. Expect roughly 200 ms for the batch. All work stays in one process.
-Worker tests use Tokio's paused clock to avoid real-time waits.
+| Location | Role |
+|---|---|
+| `crates/redrust-core/src/lib.rs` | Payload bounds and lifecycle |
+| `crates/redrust-protocol/src/{lib,worker_config}.rs` | DTOs and Rust process configuration |
+| `crates/redrust-coordinator/src/{main,lib,presence}.rs` | Listeners, routes, scheduler, auth and registry |
+| `crates/redrust-coordinator/src/storage.rs`, `storage/{persistent.rs,update.lua}` | Memory and atomic Redis operations |
+| `crates/redrust-worker/src/lib.rs`, `src/bin/network-worker.rs` | Executor and polling worker |
+| `dashboard/src/`, `dashboard/tests/` | React pages, API, polling and tests |
+| `Containerfile`, `scripts/stack.sh`, `.github/workflows/ci.yml` | Packaging, lifecycle and CI |
+| `demo-phase3.sh`, `demo-phase4.py`, `demo-phase5.py`, `demo_support.py` | Earlier standalone demos; reserve their default ports before use |

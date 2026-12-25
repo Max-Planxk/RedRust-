@@ -11,3 +11,7 @@ secrets/
 /dashboard/screenshots/
 /dashboard/coverage/
 *.tsbuildinfo
+*.aof
+*.rdb
+appendonlydir/
+*.token

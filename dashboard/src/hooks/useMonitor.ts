@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, describeError, HttpError, type Task } from '../api'
+import { api, describeError, HttpError, type Task, type WorkerPresence } from '../api'
 import { poll } from './poll'
 
 interface Snapshot {
+  presence: WorkerPresence[]
   tasks: Task[]
   detail?: Task
   updated: number
@@ -26,6 +27,7 @@ export function useMonitor(selected?: string) {
     const runner = poll(async signal => {
       if (!(await api.health(signal)).ready) throw new HttpError(503, 'Not ready')
       const tasks = await api.tasks(signal)
+      const presence = await api.workers(signal)
       let detail: Task | undefined
       if (selected && tasks.some(t => t.id === selected)) {
         detail = await api.task(selected, signal)
@@ -34,7 +36,7 @@ export function useMonitor(selected?: string) {
       if (signal.aborted) return
       const updated = Date.now()
       setNow(updated)
-      setSnapshot({ tasks, detail, updated })
+      setSnapshot({ tasks, detail, presence, updated })
       setError('')
     }, reason => setError(describeError(reason)))
     loop.current = runner

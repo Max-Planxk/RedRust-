@@ -9,6 +9,7 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       '^/health$': 'http://127.0.0.1:8080',
+      '^/workers$': 'http://127.0.0.1:8080',
       '^/tasks(?:/[^/]+)?$': 'http://127.0.0.1:8080',
     },
   },

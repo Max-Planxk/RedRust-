@@ -1,5 +1,10 @@
 export const statuses = ['Pending', 'Running', 'Succeeded', 'Failed'] as const
 export type Status = typeof statuses[number]
+export interface WorkerPresence {
+  worker_id: string
+  last_seen_ms: number
+  recently_seen: boolean
+}
 export type Failure = 'timed_out' | 'sum_overflow' | 'lease_expired'
 export type Outcome =
   | { type: 'sum'; total: number }
@@ -43,6 +48,14 @@ async function request<T>(path: string, signal: AbortSignal, input?: Submit): Pr
 }
 
 export const api = {
+  workers: async (signal: AbortSignal) => {
+    try { return await request<WorkerPresence[]>('/workers', signal) }
+    catch (error) {
+      // Phase 6 coordinators only know about task assignments.
+      if (error instanceof HttpError && error.status === 404) return []
+      throw error
+    }
+  },
   health: (signal: AbortSignal) => request<{ ready: boolean }>('/health', signal),
   tasks: (signal: AbortSignal) => request<Task[]>('/tasks', signal),
   task: (id: string, signal: AbortSignal) => request<Task>(`/tasks/${encodeURIComponent(id)}`, signal),

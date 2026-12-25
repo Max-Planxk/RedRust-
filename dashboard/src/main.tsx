@@ -54,7 +54,7 @@ function App() {
             <Icon/><span>{name}</span>
           </a>)}
       </nav>
-      <div className="backend" title="Coordinator · 127.0.0.1:8080">
+      <div className="backend" title="Coordinator readiness">
         <Server/><div>Coordinator<small>{live ? 'Backend ready' : stale ? 'Unavailable' : 'Checking'}</small></div>
         <i className={live ? 'good' : 'unknown'}/>
       </div>
@@ -77,7 +77,7 @@ function App() {
         {stale && <div role="alert" className="warning">
           {error || 'Waiting for refresh'}. {snapshot && 'Showing the last successful snapshot.'} Retrying automatically.
         </div>}
-        {snapshot ? <Page key={route} tasks={snapshot.tasks} onOpen={select} initial={initial}/> :
+        {snapshot ? <Page key={route} tasks={snapshot.tasks} presence={snapshot.presence} onOpen={select} initial={initial}/> :
           !error && <div className="panel empty" role="status"><Activity/>Connecting to coordinator…</div>}
       </main>
     </div>

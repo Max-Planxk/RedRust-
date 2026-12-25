@@ -156,9 +156,6 @@ pub(crate) struct RedisStore {
 
 impl RedisStore {
     pub fn new(url: &str, namespace: &str) -> std::result::Result<Self, &'static str> {
-        if !valid_worker(namespace) {
-            return Err("invalid REDRUST_NAMESPACE");
-        }
         let invalid = "expected a loopback redis:// URL in REDRUST_REDIS_URL";
         let mut info = url.into_connection_info().map_err(|_| invalid)?;
         match &mut info.addr {
@@ -167,8 +164,23 @@ impl RedisStore {
             }
             _ => return Err(invalid),
         }
+        Self::with_client(Client::open(info).map_err(|_| invalid)?, namespace)
+    }
+
+    pub fn private(namespace: &str) -> std::result::Result<Self, &'static str> {
+        Self::with_client(
+            Client::open(worker_config::PRIVATE_REDIS)
+                .map_err(|_| "invalid internal Redis endpoint")?,
+            namespace,
+        )
+    }
+
+    fn with_client(client: Client, namespace: &str) -> std::result::Result<Self, &'static str> {
+        if !valid_worker(namespace) {
+            return Err("invalid REDRUST_NAMESPACE");
+        }
         Ok(Self {
-            client: Client::open(info).map_err(|_| invalid)?,
+            client,
             tasks: format!("redrust:{namespace}:tasks"),
             pending: format!("redrust:{namespace}:pending"),
             deadlines: format!("redrust:{namespace}:deadlines"),

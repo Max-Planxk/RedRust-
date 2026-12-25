@@ -1,6 +1,6 @@
 [package]
 name = "redrust-coordinator"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 
 [dependencies]
@@ -13,6 +13,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 uuid = { version = "1", features = ["v4"] }
 tower-http = { version = "0.6", features = ["fs"] }
+subtle = "2.6"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

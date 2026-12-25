@@ -1,10 +1,11 @@
 import { ArrowUpRight, Cpu, Server } from 'lucide-react'
-import { statuses, type Status, type Task } from '../api'
+import { statuses, type Status, type Task, type WorkerPresence } from '../api'
+import { Presence } from '../components/Presence'
 import { icons, TaskTable } from '../components/TaskTable'
 import { summarize } from '../model'
 
-export function Overview({ tasks, onOpen }: { tasks: Task[]; onOpen: (id: string) => void }) {
-  const { counts, workers, ready } = summarize(tasks)
+export function Overview({ tasks, presence, onOpen }: { tasks: Task[]; presence: WorkerPresence[]; onOpen: (id: string) => void }) {
+  const { counts, workers, ready } = summarize(tasks, presence)
   const active = workers.filter(w => w.active.length).length
   const percent = (s: Status) => tasks.length ? counts[s] * 100 / tasks.length : 0
   const captions = {
@@ -56,7 +57,7 @@ export function Overview({ tasks, onOpen }: { tasks: Task[]; onOpen: (id: string
             <a key={worker.id} href={`#/workers/${worker.id}`}>
               <span className="symbol"><Cpu/></span>
               <div><b className="mono">{worker.id}</b>
-                <small>{worker.succeeded} succeeded · {worker.failed} failed</small></div>
+                <Presence heartbeat={worker.heartbeat}/></div>
               <span className={worker.active.length ? 'assigned' : 'muted'}>{worker.active.length} assigned</span>
             </a>)}</div>}
       </section>

@@ -89,6 +89,10 @@ impl Backend {
         RedisStore::new(url, namespace).map(Self::Redis)
     }
 
+    pub fn private_redis(namespace: &str) -> std::result::Result<Self, &'static str> {
+        RedisStore::private(namespace).map(Self::Redis)
+    }
+
     pub async fn ready(&self) -> Result<()> {
         match self {
             Self::Memory(_) => Ok(()),

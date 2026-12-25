@@ -5,7 +5,9 @@ import { once } from 'node:events'
 import { mkdir } from 'node:fs/promises'
 import assert from 'node:assert/strict'
 
-const base = 'http://127.0.0.1:8080'
+const port = Number(process.env.REDRUST_PORT ?? 8080)
+assert.ok(Number.isInteger(port) && port > 0 && port <= 65535)
+const base = `http://127.0.0.1:${port}`
 const tasks = await (await fetch(`${base}/tasks`)).json()
 assert.ok(tasks.every(t => t.result), 'Use a dedicated namespace with no unfinished tasks')
 const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN })

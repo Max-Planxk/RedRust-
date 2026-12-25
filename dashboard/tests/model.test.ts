@@ -26,6 +26,14 @@ test('observed workers include retained outcomes and only current assignments', 
   const { workers } = summarize(tasks)
   assert.deepEqual(workers.map(w => [w.id,w.active.length,w.succeeded,w.failed]), [['alpha',1,1,0],['beta',0,0,1]])
 })
+test('presence joins task history by ID without inventing assignments or freshness', () => {
+  const {workers} = summarize(tasks, [
+    {worker_id:'alpha',last_seen_ms:1,recently_seen:false},
+    {worker_id:'idle',last_seen_ms:2,recently_seen:true},
+  ])
+  assert.deepEqual(workers.map(w => [w.id,w.active.length,w.heartbeat?.recently_seen]),
+    [['alpha',1,false],['beta',0,undefined],['idle',0,true]])
+})
 test('search by ID or worker composes with each filter', () => {
   assert.deepEqual(filterTasks(tasks, ' ALPh ', 'Running'), [tasks[2]])
   assert.deepEqual(filterTasks(tasks, 'abcd', 'All'), [fresh])

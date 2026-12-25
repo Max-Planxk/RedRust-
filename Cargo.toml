@@ -6,3 +6,6 @@ members = [
     "crates/redrust-coordinator",
 ]
 resolver = "3"
+
+[workspace.package]
+version = "1.0.0"

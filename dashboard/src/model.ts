@@ -1,4 +1,4 @@
-import type { Failure, Outcome, Status, Submit, Task } from './api'
+import type { Failure, Outcome, Status, Submit, Task, WorkerPresence } from './api'
 
 export type Filter = Status | 'All' | 'Ready' | 'Delayed'
 export function filterTasks(tasks: Task[], query: string, filter: Filter) {
@@ -10,9 +10,11 @@ export function filterTasks(tasks: Task[], query: string, filter: Filter) {
   })
 }
 
-export function summarize(tasks: Task[]) {
+export function summarize(tasks: Task[], presence: WorkerPresence[] = []) {
   const counts = { Pending: 0, Running: 0, Succeeded: 0, Failed: 0, delayed: 0, exhausted: 0 }
   const workers = new Map<string, Task[]>()
+  const registry = new Map(presence.map(p => [p.worker_id, p]))
+  for (const id of registry.keys()) workers.set(id, [])
   for (const task of tasks) {
     counts[task.status]++
     if (task.status === 'Pending' && task.retry_at_ms !== null) counts.delayed++
@@ -26,7 +28,7 @@ export function summarize(tasks: Task[]) {
   return {
     counts, ready: counts.Pending - counts.delayed,
     workers: [...workers].sort(([a], [b]) => a.localeCompare(b)).map(([id, records]) => ({
-      id, records, active: records.filter(t => t.status === 'Running'),
+      id, records, heartbeat: registry.get(id), active: records.filter(t => t.status === 'Running'),
       succeeded: records.filter(t => t.status === 'Succeeded').length,
       failed: records.filter(t => t.status === 'Failed').length,
     })),
