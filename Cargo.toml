@@ -1,3 +1,8 @@
 [workspace]
-members = ["crates/redrust-core", "crates/redrust-worker"]
+members = [
+    "crates/redrust-core",
+    "crates/redrust-worker",
+    "crates/redrust-protocol",
+    "crates/redrust-coordinator",
+]
 resolver = "3"

@@ -1,0 +1,8 @@
+[package]
+name = "redrust-protocol"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+redrust-core = { path = "../redrust-core" }
+serde = { version = "1", features = ["derive"] }

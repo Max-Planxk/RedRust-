@@ -2,10 +2,13 @@
 name = "redrust-worker"
 version = "0.1.0"
 edition = "2024"
+default-run = "redrust-worker"
 
 [dependencies]
 redrust-core = { path = "../redrust-core" }
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+redrust-protocol = { path = "../redrust-protocol" }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "signal"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
