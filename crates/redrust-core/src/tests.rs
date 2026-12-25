@@ -83,6 +83,24 @@ fn retry_counts_only_when_started() {
 }
 
 #[test]
+fn repeated_start_preserves_the_only_attempt() {
+    let mut task = Task::new("id".into(), delay(1), 1).unwrap();
+    task.transition_to(Running).unwrap();
+    assert_eq!(
+        task.transition_to(Running),
+        Err(TaskError::InvalidTransition {
+            from: Running,
+            to: Running
+        })
+    );
+    assert_eq!(task.status(), Running);
+    assert_eq!(task.attempts(), 1);
+    task.transition_to(Succeeded).unwrap();
+    assert_eq!(task.status(), Succeeded);
+    assert_eq!(task.attempts(), 1);
+}
+
+#[test]
 fn exhausted_task_stays_failed() {
     let mut task = Task::new("id".into(), delay(1), 1).unwrap();
     task.transition_to(Running).unwrap();
