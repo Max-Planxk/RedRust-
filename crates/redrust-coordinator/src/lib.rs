@@ -11,12 +11,17 @@ use axum::{
 };
 use redrust_core::{MAX_ABS_VALUE, Task, TaskKind, TaskStatus};
 use redrust_protocol::*;
-use std::{env, sync::Arc};
+use std::{env, sync::Arc, time::Duration};
 use storage::{Backend, StoreError};
 use uuid::Uuid;
 
 const CAPACITY: usize = 1024;
-type Shared = Arc<Backend>;
+const DEFAULT_GRACE: u64 = 2000;
+struct Coordinator {
+    store: Backend,
+    grace_ms: u64,
+}
+type Shared = Arc<Coordinator>;
 type Error = (StatusCode, Json<ApiError>);
 type Body<T> = Result<Json<T>, JsonRejection>;
 type TaskPath = Result<Path<String>, PathRejection>;
@@ -71,9 +76,29 @@ struct Entry {
     worker_id: Option<String>,
     token: Option<String>,
     result: Option<Outcome>,
+    lease_expires_at_ms: Option<u64>,
+    retry_at_ms: Option<u64>,
+    last_failure: Option<Failure>,
+}
+
+fn backoff_ms(attempt: u8) -> u64 {
+    (500_u64 << (attempt - 1)).min(8000)
 }
 
 impl Entry {
+    fn new(task: Task, timeout_ms: u64) -> Self {
+        Self {
+            task,
+            timeout_ms,
+            worker_id: None,
+            token: None,
+            result: None,
+            lease_expires_at_ms: None,
+            retry_at_ms: None,
+            last_failure: None,
+        }
+    }
+
     fn view(&self) -> TaskView {
         TaskView {
             id: self.task.id().into(),
@@ -83,6 +108,9 @@ impl Entry {
             timeout_ms: self.timeout_ms,
             worker_id: self.worker_id.clone(),
             result: self.result,
+            lease_expires_at_ms: self.lease_expires_at_ms,
+            retry_at_ms: self.retry_at_ms,
+            last_failure: self.last_failure,
         }
     }
 
@@ -97,10 +125,14 @@ impl Entry {
         Ok(())
     }
 
-    fn assign(&mut self, worker: &str) -> Result<Claim, StoreError> {
+    fn assign(&mut self, worker: &str, now: u64, grace: u64) -> Result<Claim, StoreError> {
+        if self.retry_at_ms.is_some() {
+            return Err(StoreError::Unavailable);
+        }
         let claim_token = Uuid::new_v4().to_string();
         self.start(worker)?;
         self.token = Some(claim_token.clone());
+        self.lease_expires_at_ms = Some(now + self.timeout_ms + grace);
         Ok(Claim {
             id: self.task.id().into(),
             payload: self.task.kind().into(),
@@ -109,15 +141,52 @@ impl Entry {
         })
     }
 
-    fn finish(&mut self, report: Completion) -> Result<TaskView, StoreError> {
+    fn finish(&mut self, report: Completion, now: u64) -> Result<(), StoreError> {
         if self.task.status() != TaskStatus::Running
             || self.worker_id.as_ref() != Some(&report.worker_id)
             || self.token.as_ref() != Some(&report.claim_token)
+            || self
+                .lease_expires_at_ms
+                .is_none_or(|deadline| deadline <= now)
         {
             return Err(StoreError::Conflict);
         }
-        self.apply(report.outcome)?;
-        Ok(self.view())
+        if matches!(
+            report.outcome,
+            Outcome::Failed {
+                reason: Failure::LeaseExpired
+            }
+        ) {
+            return Err(StoreError::Invalid);
+        }
+        self.resolve(report.outcome, now)
+    }
+
+    fn resolve(&mut self, outcome: Outcome, now: u64) -> Result<(), StoreError> {
+        self.apply(outcome)?;
+        if let Outcome::Failed { reason } = outcome {
+            self.last_failure = Some(reason);
+            if !matches!(reason, Failure::SumOverflow)
+                && self.task.attempts() < self.task.max_attempts()
+            {
+                self.task
+                    .transition_to(TaskStatus::Pending)
+                    .map_err(|_| StoreError::Unavailable)?;
+                self.retry_at_ms = Some(now + backoff_ms(self.task.attempts()));
+                self.worker_id = None;
+                self.result = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn expire(&mut self, now: u64) -> Result<(), StoreError> {
+        self.resolve(
+            Outcome::Failed {
+                reason: Failure::LeaseExpired,
+            },
+            now,
+        )
     }
 
     fn apply(&mut self, outcome: Outcome) -> Result<(), StoreError> {
@@ -137,7 +206,7 @@ impl Entry {
             (
                 _,
                 Outcome::Failed {
-                    reason: Failure::TimedOut,
+                    reason: Failure::TimedOut | Failure::LeaseExpired,
                 },
             )
             | (
@@ -155,16 +224,17 @@ impl Entry {
             .map_err(|_| StoreError::Unavailable)?;
         self.result = Some(outcome);
         self.token = None;
+        self.lease_expires_at_ms = None;
         Ok(())
     }
 }
 
 pub fn app() -> Router {
-    router(Backend::default())
+    router(Backend::default(), DEFAULT_GRACE)
 }
 
 pub fn redis_app(url: &str, namespace: &str) -> Result<Router, &'static str> {
-    Backend::redis(url, namespace).map(router)
+    Ok(router(Backend::redis(url, namespace)?, DEFAULT_GRACE))
 }
 
 fn setting(name: &str, default: &str) -> Result<String, &'static str> {
@@ -176,17 +246,38 @@ fn setting(name: &str, default: &str) -> Result<String, &'static str> {
 }
 
 pub fn configured_app() -> Result<Router, &'static str> {
-    match setting("REDRUST_STORAGE", "memory")?.as_str() {
-        "memory" => Ok(app()),
-        "redis" => redis_app(
+    let grace = setting("REDRUST_LEASE_GRACE_MS", "2000")?
+        .parse::<u64>()
+        .ok()
+        .filter(|v| (100..=30000).contains(v))
+        .ok_or("REDRUST_LEASE_GRACE_MS must be 100..=30000")?;
+    let backend = match setting("REDRUST_STORAGE", "memory")?.as_str() {
+        "memory" => Backend::default(),
+        "redis" => Backend::redis(
             &setting("REDRUST_REDIS_URL", "redis://127.0.0.1:6379/")?,
             &setting("REDRUST_NAMESPACE", "local")?,
-        ),
-        _ => Err("REDRUST_STORAGE must be memory or redis"),
-    }
+        )?,
+        _ => return Err("REDRUST_STORAGE must be memory or redis"),
+    };
+    Ok(router(backend, grace))
 }
 
-fn router(backend: Backend) -> Router {
+fn router(store: Backend, grace_ms: u64) -> Router {
+    let state = Arc::new(Coordinator { store, grace_ms });
+    let weak = Arc::downgrade(&state);
+    tokio::spawn(async move {
+        let mut delay = 100;
+        loop {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let Some(shared) = weak.upgrade() else { break };
+            if shared.store.recover().await.is_err() {
+                delay = (delay * 2).min(5000);
+                eprintln!("Recovery storage error; next scan in {delay} ms");
+            } else {
+                delay = 100;
+            }
+        }
+    });
     Router::new()
         .route("/health", get(health))
         .route("/tasks", post(submit).get(list))
@@ -198,11 +289,11 @@ fn router(backend: Backend) -> Router {
             error(StatusCode::METHOD_NOT_ALLOWED, "unsupported method")
         })
         .layer(DefaultBodyLimit::max(16 * 1024))
-        .with_state(Arc::new(backend))
+        .with_state(state)
 }
 
 async fn health(State(shared): State<Shared>) -> Result<Json<Health>, Error> {
-    shared.ready().await.map_err(storage_error)?;
+    shared.store.ready().await.map_err(storage_error)?;
     Ok(Json(Health { ready: true }))
 }
 
@@ -218,27 +309,26 @@ async fn submit(
         ));
     }
     let id = Uuid::new_v4().to_string();
-    let task = Task::new(id.clone(), input.payload.into(), input.max_attempts)
+    let task = Task::new(id, input.payload.into(), input.max_attempts)
         .map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
-    let entry = Entry {
-        task,
-        timeout_ms: input.timeout_ms,
-        worker_id: None,
-        token: None,
-        result: None,
-    };
+    let entry = Entry::new(task, input.timeout_ms);
     let view = entry.view();
-    shared.submit(entry).await.map_err(storage_error)?;
+    shared.store.submit(entry).await.map_err(storage_error)?;
     Ok((StatusCode::CREATED, Json(view)))
 }
 
 async fn list(State(shared): State<Shared>) -> Result<Json<Vec<TaskView>>, Error> {
-    shared.list().await.map(Json).map_err(storage_error)
+    shared.store.list().await.map(Json).map_err(storage_error)
 }
 
 async fn detail(State(shared): State<Shared>, path: TaskPath) -> Result<Json<TaskView>, Error> {
     let id = task_id(path)?;
-    shared.detail(&id).await.map(Json).map_err(storage_error)
+    shared
+        .store
+        .detail(&id)
+        .await
+        .map(Json)
+        .map_err(storage_error)
 }
 
 async fn claim(
@@ -249,7 +339,8 @@ async fn claim(
     let input = parse(body)?;
     check_worker(&input.worker_id)?;
     match shared
-        .claim(&input.worker_id)
+        .store
+        .claim(&input.worker_id, shared.grace_ms)
         .await
         .map_err(storage_error)?
     {
@@ -267,6 +358,7 @@ async fn complete(
     let report = parse(body)?;
     check_worker(&report.worker_id)?;
     shared
+        .store
         .complete(&id, report)
         .await
         .map(Json)

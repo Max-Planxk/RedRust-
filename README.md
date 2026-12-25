@@ -1,8 +1,100 @@
-# REDRUST — Phase 4: Redis persistence and atomic scheduling
+# REDRUST — Phase 5: task leases, bounded retries and crash recovery
 
 The coordinator supports two storage backends. Both serve the same Phase 3
 HTTP routes, JSON types, validation rules and status codes. `redrust-core`
 remains dependency-free. Workers still use the HTTP API and the Tokio executor.
+
+## Crash recovery demonstration
+
+Run from the workspace root on Linux with Rust, Python 3, rootless Podman
+and free loopback ports 8080 and 16390. Run the demos one at a time.
+
+```sh
+python3 demo-phase5.py
+```
+
+This creates a dedicated Redis 7.4 container with an anonymous AOF volume.
+The script submits a 1,500 ms Delay with a 3,000 ms timeout, 500 ms grace
+and two attempts. After confirming ownership over HTTP it kills its own
+alpha process. It restarts both the coordinator and Redis during the lease
+and again during backoff, checking the stored deadlines and FIFO. The test
+harness reads alpha's original token privately from its isolated Redis hash
+to simulate a late completion. Workers only use HTTP. The script cleans up
+its child processes, container and volume.
+
+Observed output (excluding worker and listener logs):
+
+```text
+alpha killed during attempt 1
+Running lease survived coordinator and Redis AOF restart
+lease_expired: Pending, attempt count still 1
+Retry deadline survived AOF restart; one ready FIFO entry
+beta succeeded on attempt 2; stale alpha reports rejected (409)
+timed_out: Failed after 2 attempts; no remaining deadlines
+```
+
+## Scheduling and guarantees
+
+```text
+                       claim: fresh token, lease, attempts += 1
+  ready FIFO (Pending) ────────────────────────────────────────► Running
+         ▲                                                        │
+         │                                        success ────────┤──► Succeeded
+         │                                                        │
+         │                                    timeout, expiry or permanent failure
+         │                                                        ▼
+         │                                                       Failed
+         │                                                        │
+         │                                retryable and budget remains
+         │                                                        ▼
+         └──────── scheduler promotes when due ───── delayed (Pending)
+```
+
+**Lease and fencing.** A lease is the time window in which a worker owns an
+attempt. It lasts `timeout_ms + REDRUST_LEASE_GRACE_MS` from claim. A fixed
+window works because the task types have bounded inputs and execution times.
+Grace allows for request delivery, scheduling and reporting. There are no
+heartbeats or extensions. Every assignment gets a new random token, even
+when the same worker claims the task again. Checking worker ID, token,
+Running status and `now < lease_expires_at_ms` fences off obsolete attempts.
+An expired completion receives 409 even before the next scheduler pass.
+
+**Retry policy.** `timed_out` and coordinator-generated `lease_expired` are
+retryable. A worker attempting to report `lease_expired` receives 422 for
+an otherwise valid claim. `sum_overflow` is permanent. Successful tasks and
+failures with exhausted budgets stay terminal. For a retry, the coordinator
+applies `Running → Failed → Pending`, clears owner, token, lease and result,
+and retains `last_failure`. The wait after attempt `n` is
+`min(500 × 2^(n-1), 8000)` ms: 500, 1000, 2000, 4000, then 8000. Only the
+next claim consumes another attempt. Retries reuse the original payload and
+timeout; a consistently overlong Delay will exhaust its budget.
+
+Task summaries add three nullable fields: `lease_expires_at_ms`, `retry_at_ms`
+(Unix milliseconds) and `last_failure` (retained even after later success).
+A delayed retry is Pending with `retry_at_ms` set and is absent from the ready
+FIFO. A successful completion request can therefore return HTTP 200 with
+status Pending and a null result when a retry has been scheduled.
+
+**Scheduler.** Tokio checks up to 32 due entries per pass, waiting 100 ms
+between passes. Storage errors are logged and double the wait up to 5 seconds;
+a successful scan resets it. Memory uses a Unix-time anchor plus Tokio's
+monotonic clock, which tests pause and advance. Redis uses `TIME` inside
+Lua for both scheduling and deadline checks. A sorted set stores one score
+per active deadline. The scheduler reads a bounded range, then rechecks the
+exact task record, score and current time atomically for each transition.
+Several schedulers can inspect the same deadline; only one can commit it.
+
+**Delivery limits.** REDRUST provides bounded, at-least-once-style recovery.
+Exactly-once execution is not guaranteed. A worker may finish just before a
+lost report or a process pause, and another worker can execute that task
+again. Fencing protects the accepted result; it cannot stop an old process
+or undo side effects. Lost claim responses can consume attempts without any
+execution. Recovery needs a running coordinator, available storage and workers.
+Scheduler backlog, Redis clock changes and network delays affect timing.
+Memory state disappears on restart. Redis persistence depends on its volume
+and durability settings. Before upgrading a Phase 4 namespace, drain Running
+tasks or use a fresh namespace: legacy Running records have no lease and
+fail validation. Pending and terminal Phase 4 records remain readable.
 
 ## Quick persistence and two-worker check
 
@@ -27,11 +119,11 @@ Observed output (worker logs and process IDs omitted):
 Coordinator restart: 3 Pending, 1 Succeeded preserved
 Redis offline: /health and /tasks returned JSON 503
 Redis AOF restart: identical tasks
-All four typed results verified, one attempt each
+All four typed results verified; timeout exhausted two attempts
 ```
 
 The first completed sum and the worker sum both returned 42. The 2,000 ms
-delay succeeded; the 3,000 ms delay timed out at 1,000 ms.
+delay succeeded; the 3,000 ms delay timed out at 1,000 ms twice.
 
 ## Configuration and persistent local setup
 
@@ -40,11 +132,12 @@ delay succeeded; the 3,000 ms delay timed out at 1,000 ms.
 | `REDRUST_STORAGE` | `memory` | `memory` for the original demo or `redis` for persistence |
 | `REDRUST_REDIS_URL` | `redis://127.0.0.1:6379/` | Redis 7+ on 127.0.0.1 or localhost |
 | `REDRUST_NAMESPACE` | `local` | 1–64 ASCII letters, digits, `.`, `_` or `-` |
+| `REDRUST_LEASE_GRACE_MS` | `2000` | Additional time per lease, 100–30,000 ms |
 
 Invalid configuration fails at startup. With Redis selected, the coordinator
 can start while Redis is down. It opens a Tokio Redis connection per operation
-(1 s connect and 2 s response timeouts). `/health` checks access to the list
-and hash and write permissions. Backend outages return HTTP 503 with
+(1 s connect and 2 s response timeouts). `/health` checks access to the list,
+hash and sorted set and write permissions. Backend outages return HTTP 503 with
 `{"error":"task storage unavailable"}`. There is no fallback to memory.
 Keep credentials out of source control and pass configuration only to the
 coordinator. Use this setup on a trusted local machine.
@@ -82,12 +175,13 @@ the data. Stopping the container preserves its named volume.
 
 `crates/redrust-coordinator/src/storage.rs` dispatches to the mutex-protected
 memory store or the async Redis backend in `storage/persistent.rs`. Each
-namespace has two keys:
+namespace has three keys:
 
 | Key | Redis type | Contents |
 |---|---|---|
 | `redrust:<namespace>:pending` | List | FIFO of task UUIDs; append at the right, claim at the left |
-| `redrust:<namespace>:tasks` | Hash | Index mapping each UUID to a JSON record containing `payload`, private `claim_token`, and `view` (ID, status, attempts, budget, timeout, worker ID and typed result) |
+| `redrust:<namespace>:tasks` | Hash | UUID → JSON record containing `payload`, private `claim_token` and `view` (including lease, retry deadline, last failure and typed result) |
+| `redrust:<namespace>:deadlines` | Sorted set | UUID scored by lease expiry or retry eligibility; ready and terminal tasks have no score |
 
 Reads rebuild each task through `Task::new`, replay legal transitions and
 check attempts, status, worker, token and outcome. Invalid records fail closed.
@@ -97,19 +191,23 @@ Listing reads the bounded hash and sorts by ID; FIFO order comes from the list.
 Redis runs each Lua script without interleaving other clients. Scripts cannot
 roll back earlier commands on runtime errors, so the coordinator validates
 and serializes the candidate first. Scripts check key types and preflight
-the second write's permissions before changing either key.
+permissions for subsequent writes before the first mutation.
 
 1. **Submit:** check hash size, ID uniqueness and queue length, then `HSET`
    the Pending record and `RPUSH` its ID in one script.
 2. **Claim:** inspect the head without popping. Rust validates the record,
    performs `Pending → Running` once and prepares the worker ID and token.
    Lua compares both the current head and the exact original record bytes
-   before storing the updated record and popping the head atomically. If
+   before storing the updated record, indexing its lease and popping the head atomically. If
    another worker won, examine the new head. This consumes no extra attempt.
 3. **Complete:** Rust verifies Running status, worker, token and typed outcome.
-   Lua replaces only the exact record that passed those checks. A concurrent
+   Lua checks expiry, replaces only the exact record that passed those checks
+   and removes or replaces the deadline. A concurrent
    completion changes those bytes, so the loser receives 409. A terminal
-   record has no active token.
+    record has no active token.
+4. **Recover:** `storage/update.lua` uses the same conditional update for
+   expiry or promotion. Promotion checks FIFO absence, clears the retry
+   deadline and appends once. A future deadline cannot be processed early.
 
 Workers must use HTTP: direct Redis access would expose claim tokens and
 allow writes outside the coordinator's validation and scheduling rules.
@@ -126,13 +224,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --workspace
 ```
 
-The default suite covers memory and unavailable Redis. Five live tests are
+The default suite covers memory and unavailable Redis. Eight live tests are
 opt-in. With the dedicated Redis above running, each uses a fresh UUID
 namespace. Test keys remain in that dedicated instance; no database is flushed.
 
 ```sh
 REDRUST_TEST_REDIS_URL=redis://127.0.0.1:16389/ \
-  cargo test -p redrust-coordinator --test http -- --ignored
+  cargo test -p redrust-coordinator -- --ignored
 
 # Reuse the original two-worker demo on an empty Redis namespace (8080 free).
 REDRUST_STORAGE=redis REDRUST_REDIS_URL=redis://127.0.0.1:16389/ \
@@ -141,7 +239,14 @@ REDRUST_STORAGE=redis REDRUST_REDIS_URL=redis://127.0.0.1:16389/ \
 
 The live suite covers FIFO and completion checks, 16 simultaneous claims,
 concurrent completions across coordinator instances, corrupt records and
-wrong key types, and contention for the last of 1,024 slots.
+wrong key types, contention for the last of 1,024 slots, durable retries,
+competing schedulers and a completion racing expiry. The Python demos add
+real process restarts and AOF checks.
+
+Phase 5 verification: `cargo test --workspace` passed 24 tests with 8
+opt-in tests ignored. The separate live Redis command passed all 8 (one
+storage race and seven HTTP tests). Formatting, Clippy with warnings denied,
+the workspace build and the Phase 3–5 demonstrations passed.
 
 ## Phase 3 two-worker demo (memory)
 
@@ -154,7 +259,7 @@ REDRUST_STORAGE=memory bash demo-phase3.sh
 The script builds the workspace, starts a fresh coordinator, queues two delays
 and a sum, and starts two independent worker processes. Look for two different
 worker IDs on the `Running` tasks, then a successful delay, a `timed_out`
-failure and a sum of 42. Each should show one attempt. The script stops all
+failure and a sum of 42. The timeout takes two attempts, the others one. The script stops all
 three processes on exit. Scheduling determines which worker claims first.
 
 To run interactively, start the coordinator in one terminal:
@@ -203,7 +308,7 @@ unknown fields; callers cannot supply attempt counts or run commands.
 | `POST /tasks` | 201 Pending task with generated UUID |
 | `GET /tasks`, `GET /tasks/{id}` | 200 task summaries or one summary, including `result` (initially null) |
 | `POST /workers/claim` | 200 claim or 204 with no body when empty |
-| `POST /tasks/{id}/complete` | 200 updated task, including a typed success or failure |
+| `POST /tasks/{id}/complete` | 200 updated task with a terminal result or delayed retry |
 
 For example, `{"worker_id":"alpha"}` claims the oldest pending task. The
 response includes `id`, `payload`, `timeout_ms` and a fresh UUID `claim_token`.
@@ -234,11 +339,12 @@ Each worker builds a temporary one-attempt task for the existing Tokio
 executor and sends back just the outcome and claim credentials.
 
 Workers wait 500 ms after an empty claim, limit each HTTP request to 5 s
-and finish an in-flight poll and report on Ctrl+C. Request errors stop the
-worker. There are no automatic retries or leases. An interrupted worker or
-lost HTTP response can leave a task Running indefinitely. **Worker crash
-recovery is deferred to Phase 5.** Redis retains Running tasks across restarts;
-memory mode loses all tasks when the coordinator stops.
+and finish an in-flight poll and report on Ctrl+C. They allow two additional
+HTTP attempts after 200 and 400 ms for connection failures or a 503 on claim,
+and transport errors or 5xx on completion. Retransmission uses the same report
+and token without rerunning the executor. A 409 discards the stale or duplicate
+report and resumes polling. Other permanent errors or exhausted HTTP retries
+stop the worker. An ambiguous claim with no usable response is never executed.
 
 ## Task model
 
@@ -277,7 +383,7 @@ Success sets `Succeeded`. Overflow or a timeout sets `Failed` and returns an
 cooperative: the bounded sum runs without yielding and cannot be interrupted
 mid-calculation.
 
-Retries are explicit. After a timeout, a caller can use a longer limit:
+In the standalone execution library retries remain explicit. After a timeout, a caller can use a longer limit:
 
 ```rust
 task.transition_to(TaskStatus::Pending)?; // fails if attempts are exhausted
@@ -285,8 +391,8 @@ let output = execute(&mut task, Duration::from_secs(2)).await?;
 ```
 
 Cancelling the outer `execute` future after it starts can leave the task
-`Running`. A process crash loses in-memory state. Durable tracking and
-recovery from cancellation or crashes belong to a later coordinator.
+`Running`. A process crash loses local state. In network mode the coordinator
+tracks its own copy and detects missing reports through lease expiry.
 
 ## Run locally
 

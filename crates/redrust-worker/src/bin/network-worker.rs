@@ -44,11 +44,43 @@ fn options() -> Result<(Url, ClaimRequest)> {
     ))
 }
 
+enum Delivery {
+    Claim,
+    Report,
+}
+
+// Retry a claim only on connect failure or explicit unavailability. Never
+// execute without a fresh response. A report always reuses its fencing token.
+async fn send(
+    kind: Delivery,
+    request: impl Fn() -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response> {
+    for attempt in 0..=2 {
+        match request().send().await {
+            Ok(response)
+                if (matches!(kind, Delivery::Claim)
+                    && response.status() != StatusCode::SERVICE_UNAVAILABLE)
+                    || !response.status().is_server_error()
+                    || attempt == 2 =>
+            {
+                return Ok(response);
+            }
+            Err(error)
+                if attempt == 2
+                    || error.is_builder()
+                    || (matches!(kind, Delivery::Claim) && !error.is_connect()) =>
+            {
+                return Err(error.into());
+            }
+            _ => sleep(Duration::from_millis(200 << attempt)).await,
+        }
+    }
+    unreachable!()
+}
+
 async fn poll(client: &Client, base: &Url, worker: &ClaimRequest) -> Result<bool> {
-    let response = client
-        .post(base.join("workers/claim")?)
-        .json(worker)
-        .send()
+    let claims = base.join("workers/claim")?;
+    let response = send(Delivery::Claim, || client.post(claims.clone()).json(worker))
         .await?
         .error_for_status()?;
     if response.status() == StatusCode::NO_CONTENT {
@@ -85,12 +117,19 @@ async fn poll(client: &Client, base: &Url, worker: &ClaimRequest) -> Result<bool
         .path_segments_mut()
         .unwrap()
         .extend(["tasks", task.id(), "complete"]);
-    let response = client
-        .post(endpoint)
-        .json(&report)
-        .send()
-        .await?
-        .error_for_status()?;
+    let response = send(Delivery::Report, || {
+        client.post(endpoint.clone()).json(&report)
+    })
+    .await?;
+    if response.status() == StatusCode::CONFLICT {
+        eprintln!(
+            "{} discarded stale or duplicate report for {}",
+            worker.worker_id,
+            task.id()
+        );
+        return Ok(true);
+    }
+    let response = response.error_for_status()?;
     if response.status() != StatusCode::OK {
         return Err("unexpected completion status".into());
     }

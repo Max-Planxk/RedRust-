@@ -1,5 +1,5 @@
 //! Validate in Rust, then compare the exact validated bytes inside Redis.
-//! No Lua JSON conversion, duplicate lifecycle rules, or unguarded writes.
+//! Rust computes transitions. Lua anchors relative deadlines at commit time.
 use super::{CAPACITY, Entry, Result, StoreError, StoreError::*};
 use redis::{
     AsyncCommands, AsyncConnectionConfig, Client, ConnectionAddr, IntoConnectionInfo,
@@ -30,27 +30,23 @@ if not id then return nil end
 return {id, redis.call('HGET', KEYS[1], id)}
 "#;
 
-const CLAIM: &str = r#"
-if redis.call('LINDEX', KEYS[2], 0) ~= ARGV[1] then return 0 end
-if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return -1 end
-if not redis.acl_check_cmd('LPOP', KEYS[2]) then return -1 end
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
-redis.call('LPOP', KEYS[2])
-return 1
-"#;
+const UPDATE: &str = include_str!("update.lua");
 
-const COMPLETE: &str = r#"
-if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then return 0 end
-redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
-return 1
+const DUE: &str = r#"
+local t = redis.call('TIME')
+local now = t[1]*1000 + math.floor(t[2]/1000)
+return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now, 'LIMIT', 0, ARGV[1])
 "#;
 
 const READY: &str = r#"
 redis.call('HLEN', KEYS[1])
 redis.call('LLEN', KEYS[2])
+redis.call('ZCARD', KEYS[3])
 return redis.acl_check_cmd('HSET', KEYS[1], 'id', 'record')
    and redis.acl_check_cmd('RPUSH', KEYS[2], 'id')
    and redis.acl_check_cmd('LPOP', KEYS[2])
+   and redis.acl_check_cmd('ZADD', KEYS[3], 1, 'id')
+   and redis.acl_check_cmd('ZREM', KEYS[3], 'id')
 "#;
 
 #[derive(Serialize, Deserialize)]
@@ -70,8 +66,7 @@ fn encode(entry: &Entry) -> Result<String> {
     .map_err(|_| Unavailable)
 }
 
-// Phase 4 permits only one start. Replay legal transitions and cross-check all
-// derived state instead of trusting serialized attempts or status.
+// Replay prior failed attempts, then validate the current lifecycle and deadlines.
 fn restore(id: &str, raw: &str) -> Result<Entry> {
     let Record {
         view,
@@ -84,13 +79,27 @@ fn restore(id: &str, raw: &str) -> Result<Entry> {
     {
         return Err(Unavailable);
     }
-    let mut entry = Entry {
-        task: Task::new(view.id, payload.into(), view.max_attempts).map_err(|_| Unavailable)?,
-        timeout_ms: view.timeout_ms,
-        worker_id: None,
-        token: None,
-        result: None,
-    };
+    let task = Task::new(view.id, payload.into(), view.max_attempts).map_err(|_| Unavailable)?;
+    let mut entry = Entry::new(task, view.timeout_ms);
+    let prior = view
+        .attempts
+        .checked_sub(u8::from(view.worker_id.is_some()))
+        .ok_or(Unavailable)?;
+    if prior > 0 && view.last_failure.is_none() {
+        return Err(Unavailable);
+    }
+    for _ in 0..prior {
+        for status in [TaskStatus::Running, TaskStatus::Failed, TaskStatus::Pending] {
+            entry.task.transition_to(status).map_err(|_| Unavailable)?;
+        }
+    }
+    entry.last_failure = view.last_failure;
+    if let Some(at) = view.retry_at_ms {
+        if at == 0 || prior == 0 || view.worker_id.is_some() {
+            return Err(Unavailable);
+        }
+        entry.retry_at_ms = Some(at);
+    }
     if let Some(worker) = view.worker_id {
         if !valid_worker(&worker) {
             return Err(Unavailable);
@@ -99,13 +108,30 @@ fn restore(id: &str, raw: &str) -> Result<Entry> {
     }
     if let Some(outcome) = view.result {
         entry.apply(outcome).map_err(|_| Unavailable)?;
+        if let Outcome::Failed { reason } = outcome {
+            entry.last_failure = Some(reason);
+        }
     }
-    match (entry.task.status(), view.status, claim_token) {
-        (TaskStatus::Pending, Status::Pending, None)
-        | (TaskStatus::Failed, Status::Failed, None)
-        | (TaskStatus::Succeeded, Status::Succeeded, None) => (),
-        (TaskStatus::Running, Status::Running, Some(token)) if Uuid::parse_str(&token).is_ok() => {
-            entry.token = Some(token)
+    if entry.task.status() != TaskStatus::Failed
+        && (matches!(view.last_failure, Some(Failure::SumOverflow))
+            || (prior == 0 && view.last_failure.is_some()))
+    {
+        return Err(Unavailable);
+    }
+    match (
+        entry.task.status(),
+        view.status,
+        claim_token,
+        view.lease_expires_at_ms,
+    ) {
+        (TaskStatus::Pending, Status::Pending, None, None)
+        | (TaskStatus::Failed, Status::Failed, None, None)
+        | (TaskStatus::Succeeded, Status::Succeeded, None, None) => (),
+        (TaskStatus::Running, Status::Running, Some(token), Some(at))
+            if Uuid::parse_str(&token).is_ok() && at > 0 =>
+        {
+            entry.token = Some(token);
+            entry.lease_expires_at_ms = Some(at);
         }
         _ => return Err(Unavailable),
     }
@@ -125,6 +151,7 @@ pub(crate) struct RedisStore {
     client: Client,
     tasks: String,
     pending: String,
+    deadlines: String,
 }
 
 impl RedisStore {
@@ -144,6 +171,7 @@ impl RedisStore {
             client: Client::open(info).map_err(|_| invalid)?,
             tasks: format!("redrust:{namespace}:tasks"),
             pending: format!("redrust:{namespace}:pending"),
+            deadlines: format!("redrust:{namespace}:deadlines"),
         })
     }
 
@@ -161,9 +189,10 @@ impl RedisStore {
         let mut conn = self.connect().await?;
         let ready: bool = redis::cmd("EVAL")
             .arg(READY)
-            .arg(2)
+            .arg(3)
             .arg(&self.tasks)
             .arg(&self.pending)
+            .arg(&self.deadlines)
             .query_async(&mut conn)
             .await?;
         ready.then_some(()).ok_or(Unavailable)
@@ -207,7 +236,30 @@ impl RedisStore {
         Ok(restore(id, &raw)?.view())
     }
 
-    pub async fn claim(&self, worker: &str) -> Result<Option<Claim>> {
+    // All callers prepare a candidate using zero as the time origin. Redis
+    // returns the committed bytes with absolute deadlines, or nil on a race.
+    async fn update(
+        &self,
+        conn: &mut MultiplexedConnection,
+        op: &str,
+        raw: &str,
+        entry: &Entry,
+    ) -> Result<Option<String>> {
+        Ok(redis::cmd("EVAL")
+            .arg(UPDATE)
+            .arg(3)
+            .arg(&self.tasks)
+            .arg(&self.pending)
+            .arg(&self.deadlines)
+            .arg(op)
+            .arg(entry.task.id())
+            .arg(raw)
+            .arg(encode(entry)?)
+            .query_async(conn)
+            .await?)
+    }
+
+    pub async fn claim(&self, worker: &str, grace: u64) -> Result<Option<Claim>> {
         let mut conn = self.connect().await?;
         loop {
             let head: Option<(String, String)> = redis::cmd("EVAL")
@@ -221,21 +273,13 @@ impl RedisStore {
                 return Ok(None);
             };
             let mut entry = restore(&id, &raw)?;
-            let claim = entry.assign(worker)?;
-            let code: i32 = redis::cmd("EVAL")
-                .arg(CLAIM)
-                .arg(2)
-                .arg(&self.tasks)
-                .arg(&self.pending)
-                .arg(id)
-                .arg(raw)
-                .arg(encode(&entry)?)
-                .query_async(&mut conn)
-                .await?;
-            match code {
-                1 => return Ok(Some(claim)),
-                0 => continue, // Another claimant won. No write or attempt occurred here.
-                _ => return Err(Unavailable),
+            let claim = entry.assign(worker, 0, grace)?;
+            if self
+                .update(&mut conn, "claim", &raw, &entry)
+                .await?
+                .is_some()
+            {
+                return Ok(Some(claim));
             }
         }
     }
@@ -244,19 +288,36 @@ impl RedisStore {
         let mut conn = self.connect().await?;
         let raw = self.read(&mut conn, id).await?;
         let mut entry = restore(id, &raw)?;
-        let view = entry.finish(report)?;
-        let changed: bool = redis::cmd("EVAL")
-            .arg(COMPLETE)
+        entry.finish(report, 0)?;
+        let committed = self
+            .update(&mut conn, "complete", &raw, &entry)
+            .await?
+            .ok_or(Conflict)?;
+        Ok(restore(id, &committed)?.view())
+    }
+
+    pub async fn recover(&self) -> Result<()> {
+        let mut conn = self.connect().await?;
+        let ids: Vec<String> = redis::cmd("EVAL")
+            .arg(DUE)
             .arg(1)
-            .arg(&self.tasks)
-            .arg(id)
-            .arg(raw)
-            .arg(encode(&entry)?)
+            .arg(&self.deadlines)
+            .arg(super::BATCH)
             .query_async(&mut conn)
             .await?;
-        if !changed {
-            return Err(Conflict);
+        for id in ids {
+            let raw = self.read(&mut conn, &id).await?;
+            let mut entry = restore(&id, &raw)?;
+            let op = if entry.retry_at_ms.take().is_some() {
+                "promote"
+            } else if entry.lease_expires_at_ms.is_some() {
+                entry.expire(0)?;
+                "expire"
+            } else {
+                continue;
+            };
+            self.update(&mut conn, op, &raw, &entry).await?;
         }
-        Ok(view)
+        Ok(())
     }
 }

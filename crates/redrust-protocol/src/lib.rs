@@ -67,6 +67,7 @@ pub struct Claim {
 pub enum Failure {
     TimedOut,
     SumOverflow,
+    LeaseExpired,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -113,6 +114,9 @@ pub struct TaskView {
     pub timeout_ms: u64,
     pub worker_id: Option<String>,
     pub result: Option<Outcome>,
+    pub lease_expires_at_ms: Option<u64>,
+    pub retry_at_ms: Option<u64>,
+    pub last_failure: Option<Failure>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

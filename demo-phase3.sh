@@ -33,5 +33,5 @@ workers+=("$!")
 echo "Worker PIDs: ${workers[*]}"
 sleep 0.3
 api "$base/tasks"
-sleep 2
+sleep 3.5
 api "$base/tasks"
