@@ -1,3 +1,6 @@
+<p align="center">
+  <img src="assets/dmsy.png" alt="REDRUST Banner" width="100%" />
+</p>
 # REDRUST · v1.0
 
 REDRUST is an educational Rust task queue. Submit a **Sum** or **Delay** in
