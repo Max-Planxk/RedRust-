@@ -6,10 +6,10 @@
 REDRUST is an educational Rust task queue. Submit a **Sum** or **Delay** in
 Control Center, follow it through a worker process, then interrupt the worker
 and watch a bounded retry. The same coordinator supports an in-memory demo
-and a persistent Redis queue. Tasks cannot contain shell commands or code.
+and a persistent Redis queue.Tasks cannot contain shell commands or code.
 
 ```text
-Browser · React / TypeScript
+Browser · React / typescript
         │ same-origin JSON + static assets
         ▼
 Axum coordinator ◄──── authenticated HTTP ──── Tokio workers alpha, beta
